@@ -8,7 +8,7 @@
 ============================================================
 --]]
 
-local SCRIPT_VERSION = "v4.3-20261228"
+local SCRIPT_VERSION = "v4.4-20261228"
 print("[YBA] ==========================================")
 print("[YBA] YBA ALL-IN-ONE " .. SCRIPT_VERSION .. " 启动")
 print("[YBA] ==========================================")
@@ -72,9 +72,18 @@ local CFG = {
     ItemTimeout = 120,
     ItemReach   = 0.6,
     -- 收集方式: "teleport"(传送逐个) | "sweep"(横着扫) | "hop"(跳着收)
-    CollectMode = "teleport",
-    -- 安全区（收完回到这里）
+    CollectMode = "teleport",   -- 收集模式: teleport / sweep / hop
+    -- ★ 传送方式（玩家可选）
+    --   "fly"    = 平滑飞行（TweenService，最防检测）
+    --   "coord"  = 直接坐标瞬移（最快，但可能被检测）
+    --   "drop"   = 高处下落传送（先传天上再落下来，学别人的）
+    TeleportMode = "fly",
+    DropHeight = 80,            -- 高空下落模式：从多高开始掉
+
+    -- ★ 安全区（没有目标物品时去这儿躲）
     SafeSpot    = CFrame.new(978, -42, -49),
+    SafeMode    = "sky",        -- "sky" 天上躲 / "spot" 固定点
+    SkyHeight   = 500,          -- 天上躲避的高度
 
     -- 自动出售
     AutoSell    = false,
@@ -165,8 +174,64 @@ local _errLog = {}
 local kicked = false
 local rejoinCount = 0
 
+-- ============================================================
+--  4.5 自动重载：被踢后下次进服自动恢复脚本
+--  ----------------------------------------------------------
+--  用执行器的 queue_on_teleport 注册"下次进服自动执行"的代码。
+--  这样被踢（267/ErrorPrompt/断线）之后，重新进服会自动跑脚本，
+--  不需要玩家手动再执行一次。
+-- ============================================================
+
+local AUTOLOAD_URL = "https://raw.githubusercontent.com/EFYBKJI/yba-all-in-one/main/YBAAllInOne.lua"
+
+local function getQueueFunc()
+    local funcs = {
+        queue_on_teleport,
+        syn and syn.queue_on_teleport,
+        fluxus and fluxus.queue_on_teleport,
+        krnl and krnl.queue_on_teleport,
+        getgenv and getgenv().queue_on_teleport,
+        Oxygen and Oxygen.queue_on_teleport,
+        Codex and Codex.queue_on_teleport,
+        is_sirhurt_closure and queue_on_teleport,
+    }
+    for _, f in ipairs(funcs) do
+        if type(f) == "function" then return f end
+    end
+    return nil
+end
+
+local _pendingReload = false
+
+local function queueAutoReload()
+    local qf = getQueueFunc()
+    if not qf then
+        log("[重载] 执行器不支持 queue_on_teleport，跳过")
+        return false
+    end
+    local code = ('loadstring(game:HttpGet("%s?v=" .. os.time()))()'):format(AUTOLOAD_URL)
+    local ok = pcall(function() qf(code) end)
+    if ok then
+        _pendingReload = true
+        log("[重载] 已注册：下次进服自动执行脚本")
+    else
+        log("[重载] queue_on_teleport 调用失败")
+    end
+    return ok
+end
+
+-- 启动时就注册（这样即使不是被踢，正常换服也能恢复）
+if CFG.Protect and CFG.AutoRejoin then
+    task.spawn(function()
+        task.wait(3)
+        queueAutoReload()
+    end)
+end
+
 local function doRejoin(reason)
     if not CFG.Protect or not CFG.AutoRejoin then return end
+    -- 被踢前重新注册一次（确保下次进服自动恢复）
+    pcall(queueAutoReload)
     if kicked then return end
     kicked = true
     rejoinCount = rejoinCount + 1
@@ -575,20 +640,81 @@ local function flyTo(targetCF, timeout)
     return true
 end
 
--- 普通传送（保留给"直接跳"用；内部已改成飞行）
-local function teleport(cf)
+-- ★ 硬传送：直接改 CFrame（用于 NPC 对话 / 快速定位）
+--    MYSCRIPT 的"虚拟CFrame"方案是给物品拾取用的（防瞬移检测）
+--    NPC 对话不需要平滑飞 —— 你要求"直接坐标传过去"
+local function hardTeleport(cf)
     if not HRP or not cf then return false end
-    -- 用平滑飞行替代瞬移
-    if CFG.UseFly ~= false then
-        return flyTo(cf)
+    -- 走限速（防止整体传送频率异常）
+    if PROTECT and PROTECT.CanTeleport then
+        if not PROTECT.CanTeleport() then
+            task.wait(0.25)
+        end
+    end
+    local ok = pcall(function() HRP.CFrame = cf end)
+    if PROTECT and PROTECT.RecordTeleport then PROTECT.RecordTeleport() end
+    return ok
+end
+
+-- ============================================================
+--  5.2 三种传送方式（玩家可选）
+--  ----------------------------------------------------------
+--    fly   = 平滑飞行（TweenService，最防检测）
+--    coord = 直接坐标瞬移（最快，但有检测风险）
+--    drop  = 高空下落（先传天上，再掉下来 —— 你看到别人那个做法）
+-- ============================================================
+
+-- 高空下落：先传送到目标正上方，然后自由落体到目标
+local function dropTeleport(targetCF)
+    if not HRP or not targetCF then return false end
+    local char = Player.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+
+    local pos = targetCF.Position
+    local skyCF = CFrame.new(pos.X, pos.Y + (CFG.DropHeight or 80), pos.Z)
+
+    -- ① 先到天上
+    pcall(function() hrp.CFrame = skyCF end)
+    task.wait(0.15)
+
+    -- ② 让角色自由落下（重力会带下去）
+    local t0 = tick()
+    local arrived = false
+    while tick() - t0 < 4 do
+        local cur = char:FindFirstChild("HumanoidRootPart")
+        if not cur then break end
+        if (cur.Position - pos).Magnitude < 4 then
+            arrived = true
+            break
+        end
+        task.wait(0.05)
     end
 
-    -- 回退：老的限速瞬移
-    if PROTECT and PROTECT.Teleport then
-        return PROTECT.Teleport(cf)
+    -- ③ 落到附近就算到了；没到就再直接落一次
+    if not arrived then
+        local cur = char:FindFirstChild("HumanoidRootPart")
+        if cur then pcall(function() cur.CFrame = targetCF end) end
     end
-    HRP.CFrame = cf
     return true
+end
+
+-- 普通传送（按玩家选择的 CFG.TeleportMode 分发）
+local function teleport(cf)
+    if not HRP or not cf then return false end
+
+    local mode = CFG.TeleportMode or "fly"
+
+    if mode == "fly" then
+        return flyTo(cf)
+    elseif mode == "coord" then
+        return hardTeleport(cf)
+    elseif mode == "drop" then
+        return dropTeleport(cf)
+    end
+
+    -- 兜底走飞行
+    return flyTo(cf)
 end
 
 local function countItem(name)
@@ -723,6 +849,74 @@ end
 -- ============================================================
 --  7. 按等级选任务
 -- ============================================================
+-- ============================================================
+--  6.5 提示通知（右下角）
+-- ============================================================
+local _notifyGui = nil
+
+local function notify(title, content, color)
+    pcall(function()
+        if not _notifyGui then
+            local sg = Instance.new("ScreenGui")
+            sg.Name = "YBA_Notify"
+            sg.ResetOnSpawn = false
+            sg.Parent = Player:WaitForChild("PlayerGui")
+            _notifyGui = sg
+        end
+        local frame = Instance.new("Frame")
+        frame.Size = UDim2.new(0, 260, 0, 62)
+        frame.Position = UDim2.new(1, -280, 1, -90)
+        frame.BackgroundColor3 = Color3.fromRGB(20, 20, 30)
+        frame.BackgroundTransparency = 0.1
+        frame.BorderSizePixel = 0
+        frame.Parent = _notifyGui
+
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0, 8)
+        corner.Parent = frame
+
+        local t = Instance.new("TextLabel")
+        t.Size = UDim2.new(1, -16, 0, 22)
+        t.Position = UDim2.new(0, 8, 0, 6)
+        t.BackgroundTransparency = 1
+        t.Text = title
+        t.TextColor3 = color or Color3.fromRGB(255, 200, 60)
+        t.TextSize = 15
+        t.Font = Enum.Font.GothamBold
+        t.TextXAlignment = Enum.TextXAlignment.Left
+        t.Parent = frame
+
+        local c = Instance.new("TextLabel")
+        c.Size = UDim2.new(1, -16, 0, 30)
+        c.Position = UDim2.new(0, 8, 0, 28)
+        c.BackgroundTransparency = 1
+        c.Text = content
+        c.TextColor3 = Color3.fromRGB(220, 220, 220)
+        c.TextSize = 13
+        c.Font = Enum.Font.Gotham
+        c.TextXAlignment = Enum.TextXAlignment.Left
+        c.TextWrapped = true
+        c.Parent = frame
+
+        task.delay(4, function()
+            pcall(function() frame:Destroy() end)
+        end)
+    end)
+end
+
+-- ============================================================
+--  6.6 等级检测：任务要求 vs 当前等级
+-- ============================================================
+local function checkQuestLevel(questName)
+    local lv = getLevel()
+    local req = tonumber(questName:match("Lvl%.%s*(%d+)"))
+    if not req then return true, lv, 0 end
+    if lv < req then
+        return false, lv, req
+    end
+    return true, lv, req
+end
+
 local function pickQuest()
     local lv = getLevel()
     local best, bestReq = nil, 0
@@ -782,7 +976,7 @@ local function gotoQuestNPC(questName)
         return false
     end
 
-    teleport(targetCF + Vector3.new(0, 3, 0))
+    hardTeleport(targetCF + Vector3.new(0, 3, 0))
     task.wait(0.4)
     log("已传送到 NPC: %s", questName)
     return true
@@ -1398,88 +1592,146 @@ local function findMerchantPrompt()
     return nil, nil
 end
 
+-- ============================================================
+--  16.1 出售（照抄 MYSCRIPT 的 processSellQueue）
+--      ----------------------------------------------------------
+--      MYSCRIPT 的做法：
+--        1. 把物品装备到手上（hum:EquipTool）
+--        2. 直接 FireServer("EndDialogue", {...}) 走远程
+--        3. 根本不点 GUI
+--      这样不会因为"连续点按钮"被判定异常而 267 踢出。
+-- ============================================================
+
 local function sellOneItem(itemName)
     local countBefore = countItem(itemName)
+    if countBefore <= 0 then return false end
+
+    -- ① 找到 tool 并装备到手上（必须装备，服务端才能识别要卖哪个）
     local tool = nil
     if Player.Backpack then tool = Player.Backpack:FindFirstChild(itemName) end
     if not tool and Char then tool = Char:FindFirstChild(itemName) end
-    if not tool then return false end
+    if not tool then
+        log("找不到物品: %s", itemName)
+        return false
+    end
 
     local hum = Char and Char:FindFirstChildWhichIsA("Humanoid")
     if hum and tool.Parent == Player.Backpack then
         pcall(function() hum:EquipTool(tool) end)
-        task.wait(0.3)
+        task.wait(0.45)     -- MYSCRIPT 用 0.45
     end
 
+    -- ② 传送/飞到商人位置
     local prompt, merchant = findMerchantPrompt()
     if not prompt then
         log("找不到商人")
         return false
     end
 
-    -- 如果不在商人附近，传送过去
     local mPart = merchant and (merchant:FindFirstChild("HumanoidRootPart") or merchant.PrimaryPart)
     if mPart and HRP then
         local d = (mPart.Position - HRP.Position).Magnitude
         if d > 20 then
             teleport(mPart.CFrame + Vector3.new(0, 3, 0))
-            task.wait(0.4)
+            task.wait(0.6)
         end
     end
 
-    -- 弹出对话框：先 fireproximityprompt，不行就长按 E
+    -- ③ ★ 核心：走 RemoteEvent，不点 GUI（MYSCRIPT 的做法）
+    --    注意：MYSCRIPT 用的是 "Dialogue5" + NPC="Merchant"
+    local sent = false
+    pcall(function()
+        if RemoteEv then
+            RemoteEv:FireServer("EndDialogue", {
+                Option   = "Option1",
+                Dialogue = "Dialogue5",
+                NPC      = "Merchant",
+            })
+            sent = true
+        end
+    end)
+    task.wait(0.35)
+    log("出售远程: %s", sent and "已发送" or "发送失败")
+
+    -- ④ 验证：数量少了就算成功
+    task.wait(0.6)
+    local countAfter = countItem(itemName)
+    if countAfter < countBefore then
+        log("卖出成功: %s (%d → %d)", itemName, countBefore, countAfter)
+        return true
+    end
+
+    -- ⑤ 兜底：走 GUI 对话（如果远程不通）
+    log("远程未生效，尝试 GUI 对话: %s", itemName)
     local dlgOpen = false
     pcall(function() fireproximityprompt(prompt) end)
     task.wait(0.3)
     dlgOpen = Player.PlayerGui:FindFirstChild("DialogueGui") ~= nil
 
     if not dlgOpen then
-        for i = 1, 3 do
+        for i = 1, 2 do
             pressInteractKey(PROX_HOLD)
             task.wait(0.7)
             if Player.PlayerGui:FindFirstChild("DialogueGui") then
-                log("商人对话：长按 E 第 %d 次成功", i)
                 dlgOpen = true
                 break
             end
         end
     end
-    task.wait(0.4)
 
-    -- 对话 3 步：sell → deal → sell ALL
-    local step1 = waitAndClickOption("Option1", 5, "sell")
-    task.wait(0.4)
-    if step1 then
-        local step2 = waitAndClickOption("Option1", 5, "deal")
+    if dlgOpen then
         task.wait(0.4)
-        if step2 then
-            local step3 = waitAndClickOption("Option6", 5, "all")
-            task.wait(1.2)
-            local countAfter = countItem(itemName)
-            if countAfter < countBefore then
-                log("卖出成功: %s (%d → %d)", itemName, countBefore, countAfter)
-                return true
+        local step1 = waitAndClickOption("Option1", 5, "sell")
+        task.wait(0.5)
+        if step1 then
+            local step2 = waitAndClickOption("Option1", 5, "deal")
+            task.wait(0.5)
+            if step2 then
+                waitAndClickOption("Option6", 5, "all")
+                task.wait(1.2)
+                countAfter = countItem(itemName)
+                if countAfter < countBefore then
+                    log("卖出成功（GUI）: %s (%d → %d)", itemName, countBefore, countAfter)
+                    return true
+                end
             end
         end
     end
+
     log("卖出失败: %s", itemName)
     return false
 end
 
 local function sellAll()
     if not CFG.AutoSell then return 0 end
-    local sold = 0
+
+    -- 收集要卖的东西（按价值排序：贵的先卖）
     local list = {}
     for name in pairs(ITEM_CAPS) do
-        if SELL[name] and countItem(name) > 0 then table.insert(list, name) end
+        if SELL[name] and countItem(name) > 0 then
+            table.insert(list, name)
+        end
     end
     if #list == 0 then return 0 end
+
+    -- ★ 按数量从多到少排（MYSCRIPT 的思路：优先处理量大的）
+    table.sort(list, function(a, b)
+        return countItem(a) > countItem(b)
+    end)
+
     log("自动出售：%d 类物品", #list)
+
+    -- ★ 关键：一次只卖一个，且每次卖完等一会儿，防 267 踢出
+    local sold = 0
     for _, name in ipairs(list) do
         if not CFG.AutoSell then break end
-        if sellOneItem(name) then sold = sold + 1 end
-        task.wait(0.5)
+        if sellOneItem(name) then
+            sold = sold + 1
+        end
+        -- 每次卖完间隔（防频率异常）
+        task.wait(1.2 + math.random() * 0.8)
     end
+
     log("出售完成：%d/%d", sold, #list)
     return sold
 end
@@ -1497,13 +1749,33 @@ end
 -- ============================================================
 --  17. 主循环
 -- ============================================================
+local _lastLevelWarn = 0
+
 local function farmLoop()
     while CFG.Enabled do
         local quest = CFG.AutoLevel and pickQuest() or CFG.SelectedQuest
-        if not quest or quest == "" then task.wait(2) continue end
+        if not quest or quest == "" then
+            notify("没有可选任务", "等级不足或未选择任务", Color3.fromRGB(255, 120, 120))
+            task.wait(2) continue
+        end
 
         local data = questInfo[quest]
         if not data then task.wait(2) continue end
+
+        -- ★ 等级检测：任务要求 > 当前等级 → 右下角提示
+        local okLv, curLv, reqLv = checkQuestLevel(quest)
+        if not okLv then
+            if tick() - _lastLevelWarn > 10 then
+                _lastLevelWarn = tick()
+                log("等级不足: 当前 %d，需要 %d", curLv, reqLv)
+                notify(
+                    ("等级不足（需要 Lv.%d）"):format(reqLv),
+                    ("当前 Lv.%d，无法接此任务"):format(curLv),
+                    Color3.fromRGB(255, 180, 60)
+                )
+            end
+            task.wait(2) continue
+        end
 
         -- ========== 关键：先判断任务状态，不要盲跳 ==========
         local p, m = readQuest()
@@ -1648,9 +1920,28 @@ end)
 -- ============================================================
 --  17.5 物品收集循环（修：不再疯狂跳）
 -- ============================================================
+-- ============================================================
+--  17.3 安全区：没有目标物品时躲起来
+--  ----------------------------------------------------------
+--    "sky"  = 飞到天上（默认，别人打不到）
+--    "spot" = 传送到固定安全点 SafeSpot
+-- ============================================================
+local function goSafeZone()
+    if not HRP then return end
+    if CFG.SafeMode == "spot" then
+        pcall(function() HRP.CFrame = CFG.SafeSpot end)
+    else
+        local p = HRP.Position
+        local sky = CFrame.new(p.X, (CFG.SkyHeight or 500), p.Z)
+        pcall(function() HRP.CFrame = sky end)
+    end
+    if PROTECT and PROTECT.RecordTeleport then PROTECT.RecordTeleport() end
+end
+
 local function itemFarmLoop()
     local lastPos = nil
     local stuckCount = 0
+    local idleSince = tick()   -- 多久没捡到东西了
 
     while CFG.Enabled and CFG.ItemFarm do
         -- 满物品 → 先去卖，回来继续
@@ -1665,6 +1956,11 @@ local function itemFarmLoop()
 
         local list = scanItems(nil)
         if #list == 0 then
+            -- ★ 没有目标物品 → 去安全区躲
+            if tick() - idleSince > 2 then
+                goSafeZone()
+                idleSince = tick()
+            end
             task.wait(1)
         else
             -- 按距离排序，从近到远
@@ -1690,7 +1986,7 @@ local function itemFarmLoop()
             end
             lastPos = curPos
 
-            collectOne(target)
+            if collectOne(target) then idleSince = tick() end
             task.wait(0.4)
         end
         task.wait(0.4)
@@ -1753,7 +2049,7 @@ local Window = WindUI:CreateWindow({
 })
 
 Window:Tag({
-    Title = "v4.3",
+    Title = "v4.4",
     Icon = "shield",
     Color = Color3.fromHex("#1c1c1c"),
     Border = true,
@@ -1884,19 +2180,30 @@ do
         Callback = function(v) CFG.ItemTimeout = v end,
     })
 
-    S:Toggle({
-        Title = "平滑飞行（防检测）",
-        Desc = "用 TweenService 平滑飞过去，不走瞬移",
-        Value = true,
-        Callback = function(v) CFG.UseFly = v end,
+    S:Dropdown({
+        Title = "★ 传送方式",
+        Desc  = "自己选喜欢的方式",
+        Values = {
+            { Title = "平滑飞行（最防检测）", Desc = "TweenService 飞过去，最安全", Callback = function() CFG.TeleportMode = "fly" end },
+            { Title = "直接坐标瞬移（最快）", Desc = "直接改坐标，可能被检测",   Callback = function() CFG.TeleportMode = "coord" end },
+            { Title = "高空下落（学别人的）", Desc = "先传天上，再掉下来",       Callback = function() CFG.TeleportMode = "drop" end },
+        },
+        Value = nil,
+        AllowNone = true,
     })
 
     S:Slider({
         Title = "飞行速度",
-        Desc = "studs/s，太快仍会被判定异常",
         Step = 10,
         Value = { Min = 50, Max = 350, Default = 150 },
         Callback = function(v) CFG.FlySpeed = v end,
+    })
+
+    S:Slider({
+        Title = "高空下落高度",
+        Step = 10,
+        Value = { Min = 30, Max = 200, Default = 80 },
+        Callback = function(v) CFG.DropHeight = v end,
     })
 
     S:Toggle({
@@ -1904,6 +2211,24 @@ do
         Desc = "在物品上方显示名字",
         Value = false,
         Callback = function(v) CFG.ItemESP = v end,
+    })
+
+    S:Dropdown({
+        Title = "安全区模式",
+        Desc  = "没有目标物品时躲哪",
+        Values = {
+            { Title = "天上（默认）",   Desc = "飞天上，别人打不到", Callback = function() CFG.SafeMode = "sky" end },
+            { Title = "固定安全点",     Desc = "传送到 SafeSpot",   Callback = function() CFG.SafeMode = "spot" end },
+        },
+        Value = nil,
+        AllowNone = true,
+    })
+
+    S:Slider({
+        Title = "天上躲避高度",
+        Step = 50,
+        Value = { Min = 200, Max = 2000, Default = 500 },
+        Callback = function(v) CFG.SkyHeight = v end,
     })
 
     S:Button({
@@ -1934,27 +2259,47 @@ do
         end,
     })
 
-    -- 物品开关（中文名）
+    -- 物品开关 → 多选下拉（点击展开，可多选）
     local items = {}
     for name in pairs(ITEM_CAPS) do table.insert(items, name) end
     table.sort(items)
 
+    -- 构造下拉列表项（中文名）
+    local dropValues = {}
+    for _, name in ipairs(items) do
+        local info = ITEM_CAPS[name]
+        table.insert(dropValues, {
+            Title = ("%s（%s）"):format(info.zh, name),
+            Desc  = ("上限 %d"):format(info.cap),
+        })
+    end
+
     local S2 = ItemTab:Section({
-        Title = "收集开关（中文）",
-        Desc = ("关闭 = 不捡，共 " .. #items .. " 种"),
+        Title = "收集开关（点击展开多选）",
+        Desc = ("共 " .. #items .. " 种，点开后可选"),
         Box = true,
         Opened = true,
     })
 
-    for _, name in ipairs(items) do
-        local info = ITEM_CAPS[name]
-        S2:Toggle({
-            Title = info.zh,
-            Desc = ("%s（上限 %d）"):format(name, info.cap),
-            Value = true,
-            Callback = function(v) WANT[name] = v end,
-        })
-    end
+    S2:Dropdown({
+        Title = "要收集哪些物品",
+        Desc  = "点击展开，多选；不选 = 不捡",
+        Values = dropValues,
+        Value  = nil,
+        AllowNone = true,
+        Multi  = true,
+        Callback = function(selection)
+            -- 先全部关掉，再按选择打开
+            for k in pairs(WANT) do WANT[k] = false end
+            if selection then
+                for _, v in ipairs(selection) do
+                    -- 从 Title "中文（English）" 里提取英文名
+                    local eng = tostring(v.Title):match("（(.+)）")
+                    if eng then WANT[eng] = true end
+                end
+            end
+        end,
+    })
 end
 
 -- ============ 出售页 ============
@@ -1990,27 +2335,44 @@ do
         end,
     })
 
-    -- 出售开关
+    -- 出售开关 → 多选下拉
     local items = {}
     for name in pairs(ITEM_CAPS) do table.insert(items, name) end
     table.sort(items)
 
+    local dropValues = {}
+    for _, name in ipairs(items) do
+        local info = ITEM_CAPS[name]
+        table.insert(dropValues, {
+            Title = ("%s（%s）"):format(info.zh, name),
+            Desc  = ("每次卖一个"),
+        })
+    end
+
     local S2 = SellTab:Section({
-        Title = "出售开关（中文）",
-        Desc = ("关闭 = 不卖，共 " .. #items .. " 种"),
+        Title = "出售开关（点击展开多选）",
+        Desc = ("共 " .. #items .. " 种"),
         Box = true,
         Opened = true,
     })
 
-    for _, name in ipairs(items) do
-        local info = ITEM_CAPS[name]
-        S2:Toggle({
-            Title = info.zh,
-            Desc = ("%s"):format(name),
-            Value = true,
-            Callback = function(v) SELL[name] = v end,
-        })
-    end
+    S2:Dropdown({
+        Title = "要出售哪些物品",
+        Desc  = "点击展开，多选；不选 = 不卖",
+        Values = dropValues,
+        Value  = nil,
+        AllowNone = true,
+        Multi  = true,
+        Callback = function(selection)
+            for k in pairs(SELL) do SELL[k] = false end
+            if selection then
+                for _, v in ipairs(selection) do
+                    local eng = tostring(v.Title):match("（(.+)）")
+                    if eng then SELL[eng] = true end
+                end
+            end
+        end,
+    })
 end
 
 -- ============ 防护页 ============
