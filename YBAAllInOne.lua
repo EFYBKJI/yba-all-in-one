@@ -1,0 +1,1148 @@
+--[[
+============================================================
+  YBA ALL-IN-ONE  ·  Auto Farm + Protect + Item Collector
+  ----------------------------------------------------------
+  参考: WHITE-HUB-V2 (CombatFarm.lua / Farm.lua / AutoPrestige.lua)
+  UI  : Fluent (外部库) — 深色霓虹主题
+  结构: ① 基础 ② 防护模块 ③ 任务/传送/对话 ④ 打怪 ⑤ 物品 ⑥ UI
+============================================================
+--]]
+
+repeat task.wait(1) until game:IsLoaded()
+
+local Players           = game:GetService("Players")
+local Workspace         = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CollectionService = game:GetService("CollectionService")
+local CoreGui           = game:GetService("CoreGui")
+local VirtualUser       = game:GetService("VirtualUser")
+local RunService        = game:GetService("RunService")
+local TeleportService   = game:GetService("TeleportService")
+local HttpService       = game:GetService("HttpService")
+
+local Player  = Players.LocalPlayer
+local PlaceID = game.PlaceId
+
+local Char     = Player.Character or Player.CharacterAdded:Wait()
+local HRP      = Char:WaitForChild("HumanoidRootPart")
+local RemoteFn = Char:WaitForChild("RemoteFunction")
+local RemoteEv = Char:WaitForChild("RemoteEvent")
+local HUD      = Player.PlayerGui:WaitForChild("HUD")
+
+Player.CharacterAdded:Connect(function(c)
+    Char = c
+    HRP  = c:WaitForChild("HumanoidRootPart")
+    RemoteFn = c:WaitForChild("RemoteFunction")
+    RemoteEv = c:WaitForChild("RemoteEvent")
+    task.wait(1)
+end)
+
+-- ============================================================
+--  0. 日志
+-- ============================================================
+local function log(fmt, ...)
+    print(("[YBA] " .. tostring(fmt)):format(...))
+end
+
+-- ============================================================
+--  1. 配置
+-- ============================================================
+local CFG = {
+    -- 刷怪
+    Enabled     = false,
+    AutoLevel   = true,
+    MobCount    = 5,
+    PlayerDist  = 15,
+    BackOffset  = 1.1,
+    AttackDelay = 0.2,
+    LoopDelay   = 3,
+    Skills      = {},
+    SelectedQuest = "",
+
+    -- 物品
+    ItemFarm    = false,
+    ItemTimeout = 120,
+    ItemReach   = 0.6,
+
+    -- 防护（可在 UI 开关）
+    Protect     = true,
+    AntiAfk     = true,
+    AntiAfkMin  = 25,
+    AntiAfkMax  = 45,
+    AutoRejoin  = true,
+    RejoinMode  = "hop",       -- rejoin / hop / place
+    MainPlaceId = 2809202155,
+    MaxRejoin   = 20,
+    RejoinDelay = 3,
+    MuteErrors  = true,
+    MuteFuncLib = true,
+    HideTrace   = true,
+    Jitter      = 0.35,
+    RestEvery   = 300,
+    RestDuration= 15,
+}
+
+-- ============================================================
+--  2. 任务表
+-- ============================================================
+local questInfo = {
+    ["Officer Sam [Lvl. 1+]"]        = { enemy = "Thug" },
+    ["Deputy Bertrude [Lvl. 10+]"]   = { enemy = "Corrupt Police" },
+    ["Homeless Man Jill [Lvl. 15+]"] = { item = "Gold Coin", amount = 10 },
+    ["Dracula [Lvl. 20+]"]           = { enemy = "Zombie Henchman" },
+    ["William Zeppeli [Lvl. 25+]"]   = { enemy = "Vampire" },
+    ["Doppio [Lvl. 30+]"]            = { enemy = "Dio" },
+    ["Dio [Lvl. 35+]"]               = { enemy = "Jotaro" },
+}
+
+-- ============================================================
+--  3. 物品表
+-- ============================================================
+local ITEM_CAPS = {
+    ["Gold Coin"]                      = 45,
+    ["Rokakaka"]                       = 25,
+    ["Pure Rokakaka"]                  = 10,
+    ["Mysterious Arrow"]               = 25,
+    ["Diamond"]                        = 30,
+    ["Ancient Scroll"]                 = 10,
+    ["Caesar's Headband"]              = 10,
+    ["Stone Mask"]                     = 10,
+    ["Rib Cage of The Saint's Corpse"] = 20,
+    ["Quinton's Glove"]                = 10,
+    ["Zeppeli's Hat"]                  = 10,
+    ["Lucky Arrow"]                    = 10,
+    ["Lucky Stone Mask"]               = 10,
+    ["Clackers"]                       = 10,
+    ["Steel Ball"]                     = 10,
+    ["Dio's Diary"]                    = 10,
+}
+
+local WANT = {}
+for k in pairs(ITEM_CAPS) do WANT[k] = true end
+
+-- ============================================================
+--  4. 防护模块（PROTECT）
+-- ============================================================
+local PROTECT = {}
+local _errLog = {}
+
+-- 4.1 被踢检测
+local kicked = false
+local rejoinCount = 0
+
+local function doRejoin(reason)
+    if not CFG.Protect or not CFG.AutoRejoin then return end
+    if kicked then return end
+    kicked = true
+    rejoinCount = rejoinCount + 1
+
+    if rejoinCount > CFG.MaxRejoin then
+        log("重连超上限 (%d) 停止", CFG.MaxRejoin)
+        kicked = false
+        return
+    end
+
+    log("被踢: %s → 第 %d 次重连", tostring(reason), rejoinCount)
+    task.wait(CFG.RejoinDelay)
+
+    pcall(function()
+        if CFG.RejoinMode == "hop" then
+            local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100"):format(PlaceID)
+            local data = HttpService:JSONDecode(game:HttpGet(url))
+            if data and data.data then
+                for _, srv in ipairs(data.data) do
+                    if srv.playing < srv.maxPlayers then
+                        TeleportService:TeleportToPlaceInstance(PlaceID, srv.id, Player)
+                        return
+                    end
+                end
+            end
+            TeleportService:Teleport(PlaceID, Player)
+        elseif CFG.RejoinMode == "place" then
+            TeleportService:Teleport(CFG.MainPlaceId, Player)
+        else
+            TeleportService:Teleport(PlaceID, Player)
+        end
+    end)
+
+    task.delay(30, function() kicked = false end)
+end
+
+PROTECT.DoRejoin = doRejoin
+
+-- 4.2 反 AFK
+PROTECT.SetupAntiAfk = function()
+    if not CFG.AntiAfk then return end
+    pcall(function()
+        Player.Idled:Connect(function()
+            pcall(function()
+                VirtualUser:CaptureController()
+                VirtualUser:ClickButton2(Vector2.new())
+            end)
+        end)
+    end)
+    task.spawn(function()
+        while CFG.AntiAfk do
+            task.wait(math.random(CFG.AntiAfkMin, CFG.AntiAfkMax))
+            pcall(function()
+                VirtualUser:ClickButton1(Vector2.new(math.random(10,50), math.random(10,50)))
+            end)
+        end
+    end)
+end
+
+-- 4.3 被踢监听（四条通道）
+PROTECT.SetupKickListener = function()
+    pcall(function()
+        CoreGui.DescendantAdded:Connect(function(child)
+            if child.Name == "ErrorPrompt" then
+                local msg = child:FindFirstChild("ErrorMessage", true)
+                if msg then
+                    task.spawn(function()
+                        repeat task.wait(0.1) until msg.Text ~= "Label"
+                        doRejoin(msg.Text)
+                    end)
+                else
+                    doRejoin("ErrorPrompt")
+                end
+            end
+        end)
+    end)
+
+    pcall(function()
+        CoreGui.ChildAdded:Connect(function(child)
+            if child.Name == "Disconnected" then doRejoin("Disconnected") end
+        end)
+    end)
+
+    Player.CharacterRemoving:Connect(function()
+        task.delay(6, function()
+            if not Player.Character and not kicked then doRejoin("角色消失") end
+        end)
+    end)
+
+    pcall(function()
+        local old
+        old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+            if getnamecallmethod() == "Kick" then
+                doRejoin("Kick 调用")
+                return
+            end
+            return old(self, ...)
+        end))
+    end)
+end
+
+-- 4.4 静音错误
+PROTECT.SetupMuteErrors = function()
+    if not CFG.MuteErrors then return end
+    pcall(function()
+        error = function(msg, level)
+            _errLog[#_errLog + 1] = { msg = tostring(msg), t = tick() }
+            if #_errLog > 50 then table.remove(_errLog, 1) end
+            return
+        end
+    end)
+    pcall(function()
+        warn = function(...)
+            local parts = {}
+            for i = 1, select("#", ...) do parts[i] = tostring(select(i, ...)) end
+            _errLog[#_errLog + 1] = { msg = table.concat(parts, " "), t = tick() }
+            if #_errLog > 50 then table.remove(_errLog, 1) end
+        end
+    end)
+end
+
+PROTECT.SetupMuteFuncLib = function()
+    if not CFG.MuteFuncLib then return end
+    task.delay(3, function()
+        pcall(function()
+            local Modules = ReplicatedStorage:WaitForChild("Modules", 10)
+            if not Modules then return end
+            local FuncLib = require(Modules:WaitForChild("FunctionLibrary", 10))
+            if not FuncLib or type(FuncLib) ~= "table" then return end
+            local OldPcall = FuncLib.pcall
+            if type(OldPcall) ~= "function" then return end
+            FuncLib.pcall = function(...)
+                local f = ...
+                if type(f) == "function" and #getupvalues(f) == 11 then return end
+                return OldPcall(...)
+            end
+            log("FuncLib 崩溃弹窗已拦截")
+        end)
+    end)
+end
+
+-- 4.5 反检测特征
+PROTECT.SetupHideTrace = function()
+    if not CFG.HideTrace then return end
+    pcall(function()
+        if getgenv then
+            local oldG = getgenv
+            getgenv = function() return oldG() end
+        end
+    end)
+    pcall(function()
+        local oldGCS = getcallingscript
+        if oldGCS then
+            getcallingscript = function()
+                local s = oldGCS()
+                if s and s.Name then return nil end
+                return s
+            end
+        end
+    end)
+end
+
+-- 4.6 特征屏蔽（源码做法）
+PROTECT.SetupFeatureBlock = function()
+    pcall(function()
+        local itemHook
+        itemHook = hookfunction(
+            getrawmetatable(Player.Character.HumanoidRootPart.Position).__index,
+            function(p, i)
+                if getcallingscript() and getcallingscript().Name == "ItemSpawn"
+                   and tostring(i):lower() == "magnitude" then
+                    return 0
+                end
+                return itemHook(p, i)
+            end
+        )
+    end)
+    pcall(function()
+        local oldNc
+        oldNc = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+            local args = {...}
+            if getnamecallmethod() == "InvokeServer" and args[1] == "idklolbrah2de" then
+                return "  ___XP DE KEY"
+            end
+            return oldNc(self, ...)
+        end))
+    end)
+end
+
+-- 4.7 随机化
+PROTECT.Jitter = function(base)
+    if not CFG.Protect then return base end
+    local f = 1 + (math.random() * 2 - 1) * CFG.Jitter
+    return math.max(0.1, base * f)
+end
+
+-- 4.8 周期休息
+PROTECT.SetupRest = function()
+    task.spawn(function()
+        while CFG.Protect do
+            task.wait(CFG.RestEvery)
+            if CFG.Protect then
+                log("休息 %d 秒", CFG.RestDuration)
+                task.wait(CFG.RestDuration)
+            end
+        end
+    end)
+end
+
+-- 4.9 崩溃保护包装
+PROTECT.Guard = function(fn)
+    return function()
+        local ok, err = xpcall(fn, function(e)
+            _errLog[#_errLog + 1] = { msg = tostring(e), t = tick() }
+            return e
+        end)
+        if not ok then log("循环异常已拦截: %s", tostring(err)) end
+    end
+end
+
+PROTECT.DumpErrors = function()
+    for i, e in ipairs(_errLog) do
+        print(("[YBA][ERR %d] %s"):format(i, e.msg))
+    end
+    return #_errLog
+end
+
+-- 启动防护
+PROTECT.SetupAntiAfk()
+PROTECT.SetupKickListener()
+PROTECT.SetupMuteErrors()
+PROTECT.SetupMuteFuncLib()
+PROTECT.SetupHideTrace()
+PROTECT.SetupFeatureBlock()
+PROTECT.SetupRest()
+
+-- ============================================================
+--  5. 基础工具
+-- ============================================================
+local function getLevel()
+    local ok, v = pcall(function() return Player.PlayerStats.Level.Value end)
+    return ok and v or 1
+end
+
+local function readQuest()
+    local s = Player:FindFirstChild("PlayerStats")
+    if not s then return 0, 0 end
+    local p = s:FindFirstChild("QuestProgress")
+    local m = s:FindFirstChild("QuestMaxProgress")
+    return (p and tonumber(p.Value) or 0), (m and tonumber(m.Value) or 0)
+end
+
+local function teleport(cf)
+    if HRP and cf then HRP.CFrame = cf end
+end
+
+local function countItem(name)
+    local n = 0
+    local bp = Player:FindFirstChild("Backpack")
+    if bp then
+        for _, t in pairs(bp:GetChildren()) do
+            if t.Name == name then n = n + 1 end
+        end
+    end
+    if Char then
+        for _, t in pairs(Char:GetChildren()) do
+            if t:IsA("Tool") and t.Name == name then n = n + 1 end
+        end
+    end
+    return n
+end
+
+-- ============================================================
+--  6. 按等级选任务
+-- ============================================================
+local function pickQuest()
+    local lv = getLevel()
+    local best, bestReq = nil, 0
+    for name in pairs(questInfo) do
+        local req = tonumber(name:match("Lvl%.%s*(%d+)"))
+        if req and req <= lv and req > bestReq then
+            bestReq = req
+            best = name
+        end
+    end
+    return best
+end
+
+-- ============================================================
+--  7. 传送到任务 NPC
+-- ============================================================
+local function gotoQuestNPC(questName)
+    local dialogues = Workspace:FindFirstChild("Dialogues")
+    if not dialogues then
+        log("找不到 workspace.Dialogues")
+        return false
+    end
+    local dlgNode = dialogues:FindFirstChild(questName, true)
+    if not dlgNode then
+        log("找不到对话节点: %s", questName)
+        return false
+    end
+
+    local targetCF
+    if dlgNode:IsA("BasePart") then
+        targetCF = dlgNode.CFrame
+    elseif dlgNode:FindFirstChild("HumanoidRootPart") then
+        targetCF = dlgNode.HumanoidRootPart.CFrame
+    elseif dlgNode.PrimaryPart then
+        targetCF = dlgNode.PrimaryPart.CFrame
+    elseif dlgNode:IsA("Model") then
+        local sum, n = Vector3.new(), 0
+        for _, p in pairs(dlgNode:GetChildren()) do
+            if p:IsA("BasePart") then sum = sum + p.Position; n = n + 1 end
+        end
+        if n > 0 then targetCF = CFrame.new(sum / n) end
+    end
+
+    if not targetCF then
+        local dv = dlgNode:FindFirstChild("Dialogue", true)
+        if dv then
+            local living = Workspace:FindFirstChild("Living")
+            local npcModel = living and living:FindFirstChild(dv.Value, true)
+            if npcModel and npcModel:FindFirstChild("HumanoidRootPart") then
+                targetCF = npcModel.HumanoidRootPart.CFrame
+            end
+        end
+    end
+
+    if not targetCF then
+        log("拿不到 NPC 坐标: %s", questName)
+        return false
+    end
+
+    teleport(targetCF + Vector3.new(0, 3, 0))
+    task.wait(0.4)
+    log("已传送到 NPC: %s", questName)
+    return true
+end
+
+-- ============================================================
+--  8. 自动对话
+-- ============================================================
+local function acceptQuest(questName)
+    local dialogues = Workspace:FindFirstChild("Dialogues")
+    local dlgNode   = dialogues and dialogues:FindFirstChild(questName, true)
+    if not dlgNode then return false end
+
+    local dlgVal = dlgNode:FindFirstChild("Dialogue", true)
+    if not dlgVal then return false end
+    local npcDialogue = dlgVal.Value
+
+    local beforeP, beforeM = readQuest()
+
+    for i = 1, 10 do
+        pcall(function()
+            RemoteEv:FireServer("EndDialogue", {
+                ["NPC"] = npcDialogue, ["Dialogue"] = "Dialogue" .. i, ["Option"] = "Option1",
+            })
+        end)
+        task.wait(0.08)
+        local p, m = readQuest()
+        if (m or 0) > 0 and (p ~= beforeP or m ~= beforeM) then
+            log("对话成功: %s", questName)
+            return true
+        end
+        pcall(function()
+            RemoteEv:FireServer("EndDialogue", {
+                ["NPC"] = npcDialogue, ["Dialogue"] = "Dialogue" .. i,
+            })
+        end)
+        task.wait(0.08)
+        p, m = readQuest()
+        if (m or 0) > 0 and (p ~= beforeP or m ~= beforeM) then
+            log("对话成功（兼容）: %s", questName)
+            return true
+        end
+    end
+
+    pcall(function()
+        local nd = ReplicatedStorage:FindFirstChild("NewDialogue")
+        if nd then
+            local node = nd:FindFirstChild(npcDialogue)
+            if node then RemoteEv:FireServer("PromptTriggered", node) end
+        end
+    end)
+    task.wait(0.3)
+
+    local gui = Player.PlayerGui:FindFirstChild("DialogueGui")
+    if gui then
+        for i = 1, 5 do
+            local frame = gui:FindFirstChild("Frame")
+            if not frame then break end
+            local cont = frame:FindFirstChild("ClickContinue")
+            if cont then pcall(function() firesignal(cont.MouseButton1Click) end) end
+            task.wait(0.15)
+            local opt = frame:FindFirstChild("Options")
+            local o1 = opt and opt:FindFirstChild("Option1")
+            if o1 then pcall(function() firesignal(o1.TextButton.MouseButton1Click) end) end
+            task.wait(0.15)
+
+            local p, m = readQuest()
+            if (m or 0) > 0 and (p ~= beforeP or m ~= beforeM) then
+                log("对话成功（UI）: %s", questName)
+                return true
+            end
+        end
+    end
+
+    log("对话失败: %s", questName)
+    return false
+end
+
+-- ============================================================
+--  9. 召唤替身
+-- ============================================================
+local function ensureStand()
+    local c = Player.Character
+    if not c then return nil end
+    local fn = c:FindFirstChild("RemoteFunction")
+    if not fn then return nil end
+
+    local summoned = c:FindFirstChild("SummonedStand")
+    if summoned and summoned.Value == false then
+        pcall(function() fn:InvokeServer("ToggleStand", "Toggle") end)
+        task.wait(0.3)
+    end
+
+    local morph = c:FindFirstChild("StandMorph")
+    if morph and morph.PrimaryPart then
+        morph.PrimaryPart.CanCollide = true
+        local attach = morph.PrimaryPart:FindFirstChild("StandAttach")
+        if attach then
+            local ap = attach:FindFirstChild("AlignPosition")
+            local ao = attach:FindFirstChild("AlignOrientation")
+            if ap then ap.Enabled = false end
+            if ao then ao.Enabled = false end
+        end
+        return morph.PrimaryPart
+    end
+    return nil
+end
+
+-- ============================================================
+-- 10. 找最近的怪
+-- ============================================================
+local function findEnemy(name)
+    local living = Workspace:FindFirstChild("Living")
+    if not living then return nil end
+    local best, bestD = nil, math.huge
+    for _, npc in pairs(living:GetChildren()) do
+        if npc.Name == name then
+            local nh = npc:FindFirstChild("HumanoidRootPart")
+            local h  = npc:FindFirstChildWhichIsA("Humanoid")
+            if nh and h and h.Health > 0 then
+                local d = (HRP.Position - nh.Position).Magnitude
+                if d < bestD then bestD, best = d, npc end
+            end
+        end
+    end
+    return best
+end
+
+-- ============================================================
+-- 11. 战斗核心
+-- ============================================================
+local function killEnemy(enemyName)
+    local enemy = findEnemy(enemyName)
+    if not enemy then return false end
+
+    local oldPos = HRP.CFrame
+    local standPart = ensureStand()
+
+    local noclip = true
+    local conn = RunService.Stepped:Connect(function()
+        if not noclip then return end
+        local c = Player.Character
+        if not c then return end
+        local morph = c:FindFirstChild("StandMorph")
+        for _, p in pairs(c:GetDescendants()) do
+            if p:IsA("BasePart") then
+                if not (morph and p:IsDescendantOf(morph)) then
+                    p.CanCollide = false
+                end
+            end
+        end
+    end)
+
+    local killed = false
+    local dropConn = HUD.Main.DropMoney.Money.ChildAdded:Connect(function(child)
+        if tonumber(string.match(child.Name, "%d+")) then killed = true end
+    end)
+
+    local startT = tick()
+    while CFG.Enabled and tick() - startT < 60 and not killed do
+        enemy = findEnemy(enemyName)
+        if not enemy then killed = true break end
+
+        local eHRP = enemy:FindFirstChild("HumanoidRootPart")
+        local eHum = enemy:FindFirstChildWhichIsA("Humanoid")
+        if not eHRP or not eHum or eHum.Health <= 0 then killed = true break end
+
+        if standPart and standPart.Parent then
+            standPart.CFrame = eHRP.CFrame + eHRP.CFrame.LookVector * (-CFG.BackOffset)
+            HRP.CFrame = CFrame.new(
+                standPart.Position.X,
+                standPart.Position.Y - CFG.PlayerDist,
+                standPart.Position.Z
+            )
+            local fc = Char:FindFirstChild("FocusCam")
+            if not fc then
+                fc = Instance.new("ObjectValue", Char)
+                fc.Name = "FocusCam"
+            end
+            fc.Value = standPart
+        else
+            HRP.CFrame = eHRP.CFrame + eHRP.CFrame.LookVector * (-CFG.BackOffset)
+                         - Vector3.new(0, CFG.PlayerDist, 0)
+        end
+
+        if CollectionService:HasTag(enemy, "Blocking") then
+            pcall(function() RemoteEv:FireServer("InputBegan", { Input = Enum.KeyCode.R }) end)
+        else
+            pcall(function() RemoteFn:InvokeServer("Attack", "m1") end)
+        end
+
+        for _, sk in ipairs(CFG.Skills) do
+            local kc = Enum.KeyCode[sk]
+            if kc then
+                pcall(function() RemoteEv:FireServer("InputBegan", { Input = kc }) end)
+            end
+        end
+
+        task.wait(PROTECT.Jitter(CFG.AttackDelay))
+    end
+
+    noclip = false
+    conn:Disconnect()
+    dropConn:Disconnect()
+
+    local fc = Char:FindFirstChild("FocusCam")
+    if fc then fc:Destroy() end
+    teleport(oldPos)
+    task.wait(0.3)
+
+    return killed
+end
+
+-- ============================================================
+-- 12. 物品扫描
+-- ============================================================
+local function scanItems(nameFilter)
+    local out = {}
+    local spawns = Workspace:FindFirstChild("Item_Spawns")
+    local items  = spawns and spawns:FindFirstChild("Items")
+    if not items then return out end
+
+    for _, model in pairs(items:GetChildren()) do
+        pcall(function()
+            if not model:IsA("Model") then return end
+            local mesh = model:FindFirstChild("MeshPart")
+            local prompt = model:FindFirstChild("ProximityPrompt")
+            if not mesh or not prompt then return end
+
+            local objName = prompt.ObjectText
+            if nameFilter and objName ~= nameFilter then return end
+            if not nameFilter and not WANT[objName] then return end
+            if prompt.MaxActivationDistance ~= 8 then return end
+
+            local cap = ITEM_CAPS[objName]
+            if cap and countItem(objName) >= cap then return end
+
+            table.insert(out, { cframe = mesh.CFrame, prompt = prompt, name = objName, model = model })
+        end)
+    end
+    return out
+end
+
+local function collectOne(item)
+    local oldPos = HRP.CFrame
+    local got    = false
+
+    local gotConn
+    if Player.Backpack then
+        gotConn = Player.Backpack.ChildAdded:Connect(function() got = true end)
+    end
+
+    teleport(item.cframe - Vector3.new(0, CFG.ItemReach * 10, 0))
+    task.wait(0.4)
+
+    pcall(function() fireproximityprompt(item.prompt) end)
+    task.wait(0.3)
+
+    local screenGui = Player.PlayerGui:FindFirstChild("ScreenGui")
+    if screenGui then
+        for _, btn in pairs(screenGui:GetDescendants()) do
+            if btn:IsA("ImageButton") then
+                local part = btn:FindFirstChild("Part")
+                if part and part.TextColor3 == Color3.new(0, 1, 0) then
+                    for _ = 1, 10 do
+                        pcall(function()
+                            firesignal(btn.MouseEnter)
+                            firesignal(btn.MouseButton1Up)
+                            firesignal(btn.MouseButton1Click)
+                            firesignal(btn.Activated)
+                        end)
+                        task.wait(0.1)
+                        if not Player.PlayerGui:FindFirstChild("ScreenGui") then break end
+                    end
+                end
+            end
+        end
+    end
+
+    task.wait(0.5)
+    if gotConn then gotConn:Disconnect() end
+    teleport(oldPos)
+    task.wait(0.2)
+    return got
+end
+
+local function collectItem(name, need)
+    local t0 = tick()
+    log("收集 %s ×%d", name, need)
+    while CFG.Enabled and tick() - t0 < CFG.ItemTimeout do
+        if countItem(name) >= need then
+            log("%s 完成 (%d/%d)", name, countItem(name), need)
+            return true
+        end
+        local list = scanItems(name)
+        if #list == 0 then
+            task.wait(1)
+        else
+            for _, item in ipairs(list) do
+                if countItem(name) >= need then break end
+                collectOne(item)
+                task.wait(0.3)
+            end
+        end
+        task.wait(0.5)
+    end
+    return countItem(name) >= need
+end
+
+local function collectAllWanted()
+    local n = 0
+    for name, cap in pairs(ITEM_CAPS) do
+        if WANT[name] and countItem(name) < cap then
+            collectItem(name, cap)
+            n = n + 1
+        end
+    end
+    return n
+end
+
+-- ============================================================
+-- 13. 主循环
+-- ============================================================
+local function farmLoop()
+    while CFG.Enabled do
+        local quest = CFG.AutoLevel and pickQuest() or CFG.SelectedQuest
+        if not quest or quest == "" then task.wait(2) continue end
+
+        local data = questInfo[quest]
+        if not data then task.wait(2) continue end
+
+        if not gotoQuestNPC(quest) then task.wait(2) continue end
+
+        local p, m = readQuest()
+        if m == 0 or p >= m then
+            if not acceptQuest(quest) then task.wait(3) continue end
+        end
+
+        local ok, patience = false, tick() + 5
+        while tick() < patience do
+            local cp, cm = readQuest()
+            if cm > 0 then ok = true break end
+            task.wait(0.2)
+        end
+        if not ok then task.wait(2) continue end
+        log("任务激活: %s", quest)
+
+        if data.enemy then
+            local first = findEnemy(data.enemy)
+            if first and first:FindFirstChild("HumanoidRootPart") then
+                teleport(first.HumanoidRootPart.CFrame + Vector3.new(0, 3, 0))
+                task.wait(0.3)
+            end
+            local count = 0
+            while CFG.Enabled and count < CFG.MobCount do
+                local k = killEnemy(data.enemy)
+                count = count + 1
+                task.wait(0.5)
+                local cp, cm = readQuest()
+                if cm > 0 and cp >= cm then break end
+                if k then task.wait(2) end
+            end
+        elseif data.item then
+            collectItem(data.item, data.amount)
+            if CFG.ItemFarm then collectAllWanted() end
+        end
+
+        if CFG.Enabled then
+            task.wait(0.5)
+            gotoQuestNPC(quest)
+            acceptQuest(quest)
+            task.wait(CFG.LoopDelay)
+        end
+    end
+end
+
+local function itemFarmLoop()
+    while CFG.Enabled and CFG.ItemFarm do
+        local list = scanItems(nil)
+        if #list == 0 then
+            task.wait(1)
+        else
+            table.sort(list, function(a, b)
+                return (a.cframe.Position - HRP.Position).Magnitude
+                     < (b.cframe.Position - HRP.Position).Magnitude
+            end)
+            for _, item in ipairs(list) do
+                if not CFG.Enabled then break end
+                collectOne(item)
+                task.wait(0.3)
+            end
+        end
+        task.wait(0.5)
+    end
+end
+
+-- ============================================================
+-- 14. 外部 UI — Fluent
+--     https://github.com/Footagesus/Fluent (深色霓虹)
+-- ============================================================
+local Fluent = loadstring(game:HttpGet(
+    "https://github.com/Footagesus/Fluent/raw/main/Fluent.lua"))()
+
+local Window = Fluent:CreateWindow({
+    Title = "YBA ALL-IN-ONE",
+    SubTitle = "Auto Farm · Protect · Collector",
+    TabWidth = 140,
+    Size = UDim2.fromOffset(560, 420),
+    Acrylic = true,
+    Theme = "Darker",
+    MinimizeKey = Enum.KeyCode.RightShift,
+})
+
+local Tabs = {
+    Farm    = Window:AddTab({ Title = "刷怪", Icon = "swords" }),
+    Item    = Window:AddTab({ Title = "物品", Icon = "package" }),
+    Protect = Window:AddTab({ Title = "防护", Icon = "shield" }),
+    Config  = Window:AddTab({ Title = "设置", Icon = "settings" }),
+}
+
+-- ============ 刷怪页 ============
+Tabs.Farm:AddToggle("FarmToggle", {
+    Title = "启动刷怪",
+    Description = "自动传送 → 接任务 → 打怪 → 循环",
+    Default = false,
+    Callback = function(v)
+        CFG.Enabled = v
+        if v then task.spawn(PROTECT.Guard(farmLoop)) end
+    end,
+})
+
+Tabs.Farm:AddToggle("AutoLevel", {
+    Title = "自动按等级选任务",
+    Default = true,
+    Callback = function(v) CFG.AutoLevel = v end,
+})
+
+Tabs.Farm:AddSlider("PlayerDist", {
+    Title = "下沉高度",
+    Description = "遁地深度（米）",
+    Default = 15, Min = 5, Max = 30, Rounding = 0,
+    Callback = function(v) CFG.PlayerDist = v end,
+})
+
+Tabs.Farm:AddSlider("BackOffset", {
+    Title = "替身贴背距离",
+    Default = 1.1, Min = 0.5, Max = 4, Rounding = 2,
+    Callback = function(v) CFG.BackOffset = v end,
+})
+
+Tabs.Farm:AddSlider("MobCount", {
+    Title = "每轮打几只",
+    Default = 5, Min = 1, Max = 20, Rounding = 0,
+    Callback = function(v) CFG.MobCount = v end,
+})
+
+Tabs.Farm:AddSlider("AttackDelay", {
+    Title = "攻击间隔（秒）",
+    Description = "低于 0.15 容易被检测",
+    Default = 0.2, Min = 0.15, Max = 1, Rounding = 2,
+    Callback = function(v) CFG.AttackDelay = v end,
+})
+
+Tabs.Farm:AddDropdown("QuestSelect", {
+    Title = "手动选任务",
+    Values = (function()
+        local t = {}
+        for k in pairs(questInfo) do table.insert(t, k) end
+        return t
+    end)(),
+    Multi = false,
+    Default = "",
+    Callback = function(v) CFG.SelectedQuest = v; CFG.AutoLevel = false end,
+})
+
+Tabs.Farm:AddButton({
+    Title = "📡 传送到任务 NPC",
+    Callback = function()
+        local q = CFG.AutoLevel and pickQuest() or CFG.SelectedQuest
+        if q then gotoQuestNPC(q) end
+    end,
+})
+
+Tabs.Farm:AddButton({
+    Title = "💬 立即对话",
+    Callback = function()
+        local q = CFG.AutoLevel and pickQuest() or CFG.SelectedQuest
+        if q then acceptQuest(q) end
+    end,
+})
+
+-- ============ 物品页 ============
+Tabs.Item:AddToggle("ItemFarm", {
+    Title = "启动自动收集",
+    Description = "按下方勾选项收集",
+    Default = false,
+    Callback = function(v)
+        CFG.ItemFarm = v
+        if v then task.spawn(PROTECT.Guard(itemFarmLoop)) end
+    end,
+})
+
+Tabs.Item:AddSlider("ItemTimeout", {
+    Title = "单件超时（秒）",
+    Default = 120, Min = 30, Max = 300, Rounding = 0,
+    Callback = function(v) CFG.ItemTimeout = v end,
+})
+
+Tabs.Item:AddSection("收集开关（关闭 = 不捡）")
+
+for name, cap in pairs(ITEM_CAPS) do
+    Tabs.Item:AddToggle("item_" .. name, {
+        Title = name,
+        Description = ("上限 %d"):format(cap),
+        Default = true,
+        Callback = function(v) WANT[name] = v end,
+    })
+end
+
+Tabs.Item:AddButton({
+    Title = "🔍 扫描当前可捡物品",
+    Callback = function()
+        local list = scanItems(nil)
+        log("可捡 %d 件：", #list)
+        for _, it in ipairs(list) do
+            log("  - %s @ %s", it.name, tostring(it.cframe.Position))
+        end
+    end,
+})
+
+Tabs.Item:AddButton({
+    Title = "📦 一次性收集所有勾选项",
+    Callback = function()
+        task.spawn(function() collectAllWanted() end)
+    end,
+})
+
+-- ============ 防护页 ============
+Tabs.Protect:AddToggle("ProtectToggle", {
+    Title = "🛡️ 防风总开关",
+    Description = "关闭后所有防护失效",
+    Default = true,
+    Callback = function(v)
+        CFG.Protect = v
+        log("防护：%s", v and "开启" or "关闭")
+    end,
+})
+
+Tabs.Protect:AddToggle("AntiAfkToggle", {
+    Title = "反挂机（反 AFK）",
+    Description = "Idled 自动响应 + 定时微动",
+    Default = true,
+    Callback = function(v) CFG.AntiAfk = v end,
+})
+
+Tabs.Protect:AddSlider("AntiAfkMin", {
+    Title = "反 AFK 最小间隔（秒）",
+    Default = 25, Min = 10, Max = 60, Rounding = 0,
+    Callback = function(v) CFG.AntiAfkMin = v end,
+})
+
+Tabs.Protect:AddSlider("AntiAfkMax", {
+    Title = "反 AFK 最大间隔（秒）",
+    Default = 45, Min = 30, Max = 120, Rounding = 0,
+    Callback = function(v) CFG.AntiAfkMax = v end,
+})
+
+Tabs.Protect:AddToggle("AutoRejoinToggle", {
+    Title = "被踢自动回归",
+    Description = "检测到踢出/掉线后自动重连",
+    Default = true,
+    Callback = function(v) CFG.AutoRejoin = v end,
+})
+
+Tabs.Protect:AddDropdown("RejoinMode", {
+    Title = "回归方式",
+    Values = { "rejoin - 原地重连", "hop - 换服务器", "place - 回主游戏" },
+    Multi = false,
+    Default = "hop - 换服务器",
+    Callback = function(v)
+        CFG.RejoinMode = v:match("^(%w+)") or "rejoin"
+    end,
+})
+
+Tabs.Protect:AddSlider("MaxRejoin", {
+    Title = "重连上限",
+    Description = "防止死循环被踢",
+    Default = 20, Min = 5, Max = 50, Rounding = 0,
+    Callback = function(v) CFG.MaxRejoin = v end,
+})
+
+Tabs.Protect:AddSlider("RejoinDelay", {
+    Title = "重连延迟（秒）",
+    Default = 3, Min = 1, Max = 15, Rounding = 0,
+    Callback = function(v) CFG.RejoinDelay = v end,
+})
+
+Tabs.Protect:AddToggle("MuteErrorsToggle", {
+    Title = "静音错误",
+    Description = "吞掉 error / warn 弹窗",
+    Default = true,
+    Callback = function(v) CFG.MuteErrors = v end,
+})
+
+Tabs.Protect:AddToggle("MuteFuncLibToggle", {
+    Title = "拦截崩溃弹窗",
+    Description = "FuncLib.pcall 崩溃提示",
+    Default = true,
+    Callback = function(v) CFG.MuteFuncLib = v end,
+})
+
+Tabs.Protect:AddToggle("HideTraceToggle", {
+    Title = "隐藏脚本特征",
+    Description = "getgenv / getcallingscript 屏蔽",
+    Default = true,
+    Callback = function(v) CFG.HideTrace = v end,
+})
+
+Tabs.Protect:AddToggle("JitterToggle", {
+    Title = "行为随机化",
+    Description = "攻击间隔 ±35% 抖动",
+    Default = true,
+    Callback = function(v) CFG.Jitter = v and 0.35 or 0 end,
+})
+
+Tabs.Protect:AddSlider("RestEvery", {
+    Title = "休息间隔（秒）",
+    Default = 300, Min = 60, Max = 900, Rounding = 0,
+    Callback = function(v) CFG.RestEvery = v end,
+})
+
+Tabs.Protect:AddSlider("RestDuration", {
+    Title = "休息时长（秒）",
+    Default = 15, Min = 5, Max = 60, Rounding = 0,
+    Callback = function(v) CFG.RestDuration = v end,
+})
+
+Tabs.Protect:AddButton({
+    Title = "🧪 立即测试防护",
+    Callback = function()
+        log("防护总开关=%s 反AFK=%s 自动回归=%s 模式=%s",
+            tostring(CFG.Protect), tostring(CFG.AntiAfk),
+            tostring(CFG.AutoRejoin), CFG.RejoinMode)
+    end,
+})
+
+Tabs.Protect:AddButton({
+    Title = "📋 查看错误日志",
+    Callback = function()
+        local n = PROTECT.DumpErrors()
+        log("共 %d 条", n)
+    end,
+})
+
+-- ============ 设置页 ============
+Tabs.Config:AddSection("信息")
+
+Tabs.Config:AddParagraph({
+    Title = "YBA ALL-IN-ONE",
+    Content = "自动刷怪 · 物品收集 · 反检测防护\n参考 WHITE-HUB-V2 真实实现",
+})
+
+Tabs.Config:AddButton({
+    Title = "🔄 重置所有防护默认值",
+    Callback = function()
+        CFG.Protect = true
+        CFG.AntiAfk = true
+        CFG.AutoRejoin = true
+        CFG.MuteErrors = true
+        CFG.MuteFuncLib = true
+        CFG.HideTrace = true
+        CFG.Jitter = 0.35
+        CFG.RejoinMode = "hop"
+        log("已重置")
+    end,
+})
+
+Window:SelectTab(1)
+log("加载完成 · UI 已就绪 (RightShift 最小化)")
