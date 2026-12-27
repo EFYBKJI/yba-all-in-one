@@ -8,7 +8,7 @@
 ============================================================
 --]]
 
-local SCRIPT_VERSION = "v4.0-20261228"
+local SCRIPT_VERSION = "v4.1-20261228"
 print("[YBA] ==========================================")
 print("[YBA] YBA ALL-IN-ONE " .. SCRIPT_VERSION .. " 启动")
 print("[YBA] ==========================================")
@@ -602,6 +602,100 @@ end
 -- ============================================================
 --  9. 自动对话接任务（含"点击弹出对话框"这一步）
 -- ============================================================
+-- ============================================================
+--  9.5 模拟键盘互动（长按 E）—— 对话弹出主通道
+-- ============================================================
+-- YBA 的 NPC 用 ProximityPrompt，需要「站到范围里 + 按住 E」才会弹对话框。
+-- fireproximityprompt 只是执行器跳过的函数，有些情况服务端不认。
+-- 所以这里用 VirtualInputManager 真的模拟键盘按 E（长按）。
+
+local PROX_KEY = Enum.KeyCode.E          -- 互动键（Roblox 默认 E）
+local PROX_HOLD = 0.35                    -- 长按秒数
+
+-- 找 NPC 身上的 ProximityPrompt
+local function findPromptFor(questName)
+    local dialogues = Workspace:FindFirstChild("Dialogues")
+    if not dialogues then return nil end
+    local node = dialogues:FindFirstChild(questName, true)
+    if not node then return nil end
+    return node:FindFirstChildWhichIsA("ProximityPrompt", true)
+end
+
+-- 用真实键盘事件按 E（先按下、保持 HoldDuration、再松开）
+local function pressInteractKey(hold)
+    hold = hold or PROX_HOLD
+    pcall(function()
+        VirtualInputManager:SendKeyEvent(true,  PROX_KEY, false, game)  -- 按下
+    end)
+    task.wait(hold)
+    pcall(function()
+        VirtualInputManager:SendKeyEvent(false, PROX_KEY, false, game)  -- 松开
+    end)
+end
+
+-- 尝试用键盘把对话框顶出来；成功返回 true
+-- 逻辑：站在 NPC 附近 → 连按 3 次 E（每次间隔 0.6~1.0s）→ 看 DialogueGui 在不在
+local function openDialogueByKey(prompt, questName)
+    -- 先确保站进了 prompt 的激活范围
+    if prompt then
+        local part = prompt.Parent
+        if part and part:IsA("BasePart") then
+            local dist = prompt.MaxActivationDistance
+            -- 如果太远，先传送过去
+            if HRP and (HRP.Position - part.Position).Magnitude > dist * 0.8 then
+                teleport(part.CFrame + Vector3.new(0, 3, 0))
+                task.wait(0.25)
+            end
+        elseif prompt.Parent and prompt.Parent:IsA("Model") then
+            local mhrp = prompt.Parent:FindFirstChild("HumanoidRootPart") or prompt.Parent.PrimaryPart
+            if mhrp then
+                if HRP and (HRP.Position - mhrp.Position).Magnitude > 8 then
+                    teleport(mhrp.CFrame + Vector3.new(0, 3, 0))
+                    task.wait(0.25)
+                end
+            end
+        end
+    end
+
+    -- 先试执行器 API（最快；HoldDuration=0 时直接成功）
+    if prompt then
+        pcall(function() fireproximityprompt(prompt) end)
+        task.wait(0.25)
+        if Player.PlayerGui:FindFirstChild("DialogueGui") then
+            log("[%s] fireproximityprompt 成功弹框", questName)
+            return true
+        end
+    end
+
+    -- fireproximityprompt 不够 → 真的长按 E，连按 3 次
+    for i = 1, 3 do
+        pressInteractKey(PROX_HOLD)
+        task.wait(0.6 + math.random() * 0.4)
+        if Player.PlayerGui:FindFirstChild("DialogueGui") then
+            log("[%s] 长按 E 第 %d 次成功弹框", questName, i)
+            return true
+        end
+    end
+
+    -- 再兜底：直接用 RemoteEvent PromptTriggered
+    pcall(function()
+        if RemoteEv then
+            RemoteEv:FireServer("PromptTriggered", prompt)
+        end
+    end)
+    task.wait(0.3)
+    if Player.PlayerGui:FindFirstChild("DialogueGui") then
+        log("[%s] PromptTriggered 成功弹框", questName)
+        return true
+    end
+
+    return false
+end
+
+-- ============================================================
+--  9. 自动对话接任务
+--    步骤：键盘按 E 弹框 → 点「继续」推进 → 点选项接任务
+-- ============================================================
 local function acceptQuest(questName)
     local dialogues = Workspace:FindFirstChild("Dialogues")
     local dlgNode   = dialogues and dialogues:FindFirstChild(questName, true)
@@ -612,32 +706,45 @@ local function acceptQuest(questName)
     local npcDialogue = dlgVal.Value
 
     local beforeP, beforeM = readQuest()
+    local prompt = findPromptFor(questName)
 
-    -- ===== 第 0 步：点 NPC 的 ProximityPrompt 弹出对话框 =====
-    local prompt = dlgNode:FindFirstChildWhichIsA("ProximityPrompt", true)
-    if prompt then
-        pcall(function() fireproximityprompt(prompt) end)
-        task.wait(0.3)
+    -- ===== 第 0 步：弹出对话框（键盘按 E 为主）=====
+    if not openDialogueByKey(prompt, questName) then
+        log("[%s] 对话框未弹出，继续尝试远程推进", questName)
     end
 
-    -- 如果 DialogueGui 还没出现，物理点屏幕中央（模拟真的按 E）
-    for _ = 1, 5 do
-        if Player.PlayerGui:FindFirstChild("DialogueGui") then break end
-        pcall(function()
-            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
-            task.wait(0.05)
-            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
-        end)
-        task.wait(0.2)
-    end
-
+    -- ===== 第 1 步：先用 GUI 点击（最接近真人）=====
     local gui = Player.PlayerGui:FindFirstChild("DialogueGui")
-    if not gui then
-        log("[%s] 对话框没弹出，尝试 Remote 方式", questName)
-        -- 兜底：走 EndDialogue 远程
+    if gui then
+        for i = 1, 12 do
+            -- 优先点选项（接任务）
+            local clickedOpt = waitAndClickOption("Option1", 1.2, "accept")
+            if not clickedOpt then
+                -- 没选项就点"继续"
+                advanceDialogue(gui)
+            end
+            task.wait(0.15)
+
+            -- 点完看任务有没有被接
+            local p, m = readQuest()
+            if (m or 0) > 0 and (p ~= beforeP or m ~= beforeM) then
+                log("[%s] 对话成功（GUI 点击）", questName)
+                return true
+            end
+
+            -- 对话窗口关了就是走完了
+            if not Player.PlayerGui:FindFirstChild("DialogueGui") then
+                local p2, m2 = readQuest()
+                if (m2 or 0) > 0 then
+                    log("[%s] 对话完成（窗口已关闭）", questName)
+                    return true
+                end
+                break
+            end
+        end
     end
 
-    -- ===== 第 1 步：EndDialogue 远程（快，优先）=====
+    -- ===== 第 2 步：Remote 兜底 =====
     for i = 1, 10 do
         pcall(function()
             if RemoteEv then
@@ -649,43 +756,12 @@ local function acceptQuest(questName)
         task.wait(0.08)
         local p, m = readQuest()
         if (m or 0) > 0 and (p ~= beforeP or m ~= beforeM) then
-            log("对话成功（Remote）: %s", questName)
-            return true
-        end
-        pcall(function()
-            if RemoteEv then
-                RemoteEv:FireServer("EndDialogue", {
-                    ["NPC"] = npcDialogue, ["Dialogue"] = "Dialogue" .. i,
-                })
-            end
-        end)
-        task.wait(0.08)
-        p, m = readQuest()
-        if (m or 0) > 0 and (p ~= beforeP or m ~= beforeM) then
-            log("对话成功（Remote 兼容）: %s", questName)
+            log("[%s] 对话成功（Remote）", questName)
             return true
         end
     end
 
-    -- ===== 第 2 步：GUI 点击（模拟真实操作）=====
-    local dlg2 = Player.PlayerGui:FindFirstChild("DialogueGui")
-    if dlg2 then
-        for _ = 1, 8 do
-            local used = waitAndClickOption("Option1", 1.5, "accept")
-            if used then
-                task.wait(0.2)
-            else
-                advanceDialogue(dlg2)
-            end
-            local p, m = readQuest()
-            if (m or 0) > 0 and (p ~= beforeP or m ~= beforeM) then
-                log("对话成功（GUI 点击）: %s", questName)
-                return true
-            end
-        end
-    end
-
-    log("对话失败: %s", questName)
+    log("[%s] 对话失败", questName)
     return false
 end
 
@@ -1107,8 +1183,24 @@ local function sellOneItem(itemName)
         end
     end
 
+    -- 弹出对话框：先 fireproximityprompt，不行就长按 E
+    local dlgOpen = false
     pcall(function() fireproximityprompt(prompt) end)
-    task.wait(0.6)
+    task.wait(0.3)
+    dlgOpen = Player.PlayerGui:FindFirstChild("DialogueGui") ~= nil
+
+    if not dlgOpen then
+        for i = 1, 3 do
+            pressInteractKey(PROX_HOLD)
+            task.wait(0.7)
+            if Player.PlayerGui:FindFirstChild("DialogueGui") then
+                log("商人对话：长按 E 第 %d 次成功", i)
+                dlgOpen = true
+                break
+            end
+        end
+    end
+    task.wait(0.4)
 
     -- 对话 3 步：sell → deal → sell ALL
     local step1 = waitAndClickOption("Option1", 5, "sell")
@@ -1319,7 +1411,7 @@ local Window = WindUI:CreateWindow({
 })
 
 Window:Tag({
-    Title = "v4.0",
+    Title = "v4.1",
     Icon = "shield",
     Color = Color3.fromHex("#1c1c1c"),
     Border = true,
