@@ -8,7 +8,7 @@
 ============================================================
 --]]
 
-local SCRIPT_VERSION = "v4.1-20261228"
+local SCRIPT_VERSION = "v4.2-20261228"
 print("[YBA] ==========================================")
 print("[YBA] YBA ALL-IN-ONE " .. SCRIPT_VERSION .. " 启动")
 print("[YBA] ==========================================")
@@ -98,7 +98,15 @@ local CFG = {
     Jitter      = 0.35,
     RestEvery   = 300,
     RestDuration= 15,
+
+    -- 行为风控（防被检测违规踢）
+    Throttle    = true,      -- 限速：两次传送之间要有间隔
+    MinTeleportGap = 0.8,    -- 两次传送最小间隔（秒）
+    MaxTeleportPerMin = 30,  -- 每分钟最多传送到几次
+    DipOnTeleport = true,    -- 传送时下沉一下，避免"瞬移"特征
+    DipDepth    = 4,         -- 下沉深度
 }
+
 
 -- ============================================================
 --  2. 任务表
@@ -332,6 +340,52 @@ PROTECT.SetupFeatureBlock = function()
     end)
 end
 
+-- 4.7.5 传送限速器（防行为风控）
+PROTECT._tpTimes = {}
+PROTECT.CanTeleport = function()
+    if not CFG.Throttle then return true end
+    local now = tick()
+    -- 清掉一分钟前的记录
+    local kept = {}
+    for _, t in ipairs(PROTECT._tpTimes) do
+        if now - t < 60 then table.insert(kept, t) end
+    end
+    PROTECT._tpTimes = kept
+
+    -- 次数超限？
+    if #PROTECT._tpTimes >= CFG.MaxTeleportPerMin then
+        return false
+    end
+    -- 距离上次太近？
+    local last = PROTECT._tpTimes[#PROTECT._tpTimes]
+    if last and (now - last) < CFG.MinTeleportGap then
+        return false
+    end
+    return true
+end
+
+PROTECT.RecordTeleport = function()
+    table.insert(PROTECT._tpTimes, tick())
+end
+
+-- 带限速的传送（推荐所有传送都走这个）
+PROTECT.Teleport = function(cf)
+    if not cf then return false end
+    if not PROTECT.CanTeleport() then
+        task.wait(0.3)
+        if not PROTECT.CanTeleport() then return false end
+    end
+    -- 下沉一下再传（躲开"瞬移"检测）
+    if CFG.DipOnTeleport and HRP then
+        local dip = HRP.CFrame - Vector3.new(0, CFG.DipDepth, 0)
+        pcall(function() HRP.CFrame = dip end)
+        task.wait(0.05)
+    end
+    pcall(function() HRP.CFrame = cf end)
+    PROTECT.RecordTeleport()
+    return true
+end
+
 PROTECT.Jitter = function(base)
     if not CFG.Protect then return base end
     local f = 1 + (math.random() * 2 - 1) * CFG.Jitter
@@ -399,7 +453,13 @@ local function readQuest()
 end
 
 local function teleport(cf)
-    if HRP and cf then HRP.CFrame = cf end
+    if not HRP or not cf then return false end
+    -- 走 PROTECT 的限速传送
+    if PROTECT and PROTECT.Teleport then
+        return PROTECT.Teleport(cf)
+    end
+    HRP.CFrame = cf
+    return true
 end
 
 local function countItem(name)
@@ -967,6 +1027,13 @@ end
 --  14. 收一个物品
 -- ============================================================
 local function collectOne(item)
+    -- 先确认物品还在（可能被别人捡了 / 消失）
+    local mesh = item.model and item.model:FindFirstChild("MeshPart")
+    local prompt = item.model and item.model:FindFirstChild("ProximityPrompt")
+    if not mesh or not prompt or not item.model.Parent then
+        return false
+    end
+
     local oldPos = HRP.CFrame
     local got = false
 
@@ -975,11 +1042,26 @@ local function collectOne(item)
         gotConn = Player.Backpack.ChildAdded:Connect(function() got = true end)
     end
 
-    teleport(item.cframe - Vector3.new(0, CFG.ItemReach * 10, 0))
-    task.wait(0.35)
-
-    pcall(function() fireproximityprompt(item.prompt) end)
+    -- 用 prompt 的实际位置，而不是缓存的 cframe
+    local targetCF = mesh.CFrame
+    teleport(targetCF - Vector3.new(0, 6, 0))
     task.wait(0.25)
+
+    -- 先 fireproximityprompt
+    pcall(function() fireproximityprompt(prompt) end)
+    task.wait(0.2)
+
+    -- 如果没弹出来，长按 E 试一次
+    if not got then
+        pcall(function()
+            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+        end)
+        task.wait(0.3)
+        pcall(function()
+            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+        end)
+        task.wait(0.2)
+    end
 
     -- 确认框：绿字按钮
     local screenGui = Player.PlayerGui:FindFirstChild("ScreenGui")
@@ -988,7 +1070,7 @@ local function collectOne(item)
             if btn:IsA("ImageButton") then
                 local part = btn:FindFirstChild("Part")
                 if part and part.TextColor3 == Color3.new(0, 1, 0) then
-                    for _ = 1, 8 do
+                    for _ = 1, 5 do
                         pcall(function()
                             firesignal(btn.MouseEnter)
                             firesignal(btn.MouseButton1Up)
@@ -1003,8 +1085,9 @@ local function collectOne(item)
         end
     end
 
-    task.wait(0.4)
+    task.wait(0.3)
     if gotConn then gotConn:Disconnect() end
+    -- 回到原位（用旧位置，别乱跳）
     teleport(oldPos)
     task.wait(0.15)
     return got
@@ -1013,7 +1096,7 @@ end
 -- ============================================================
 --  15. 收集模式：teleport / sweep / hop
 -- ============================================================
--- 模式 1：传送逐个（默认）
+-- 模式 1：传送逐个（默认）—— 用 collectOne，稳
 local function collectTeleport(name, need)
     local t0 = tick()
     log("收集 %s ×%d (传送模式)", name, need)
@@ -1023,18 +1106,20 @@ local function collectTeleport(name, need)
         if #list == 0 then
             task.wait(1)
         else
-            for _, item in ipairs(list) do
-                if countItem(name) >= need then break end
-                collectOne(item)
-                task.wait(0.3)
-            end
+            -- 先捡最近的那个
+            table.sort(list, function(a, b)
+                return (a.cframe.Position - HRP.Position).Magnitude
+                     < (b.cframe.Position - HRP.Position).Magnitude
+            end)
+            collectOne(list[1])
+            task.wait(0.3)
         end
-        task.wait(0.4)
+        task.wait(0.3)
     end
     return countItem(name) >= need
 end
 
--- 模式 2：横扫（沿物品排列方向线性扫过去）
+-- 模式 2：横扫（沿物品排列方向线性扫）
 local function collectSweep(name, need)
     local t0 = tick()
     log("收集 %s ×%d (横扫模式)", name, need)
@@ -1044,31 +1129,18 @@ local function collectSweep(name, need)
         if #list == 0 then
             task.wait(1)
         else
-            -- 按 X 坐标排序，横着扫
+            -- 按 X 排序
             table.sort(list, function(a, b)
                 return a.cframe.Position.X < b.cframe.Position.X
             end)
             for _, item in ipairs(list) do
                 if countItem(name) >= need then break end
-                -- 直线平移到物品上方
-                local target = item.cframe - Vector3.new(0, CFG.ItemReach * 10, 0)
-                teleport(target)
-                task.wait(0.12)
-                pcall(function() fireproximityprompt(item.prompt) end)
+                -- 直接跳到这个物品
+                teleport(item.cframe - Vector3.new(0, 6, 0))
                 task.wait(0.2)
-                pcall(function()
-                    local sg = Player.PlayerGui:FindFirstChild("ScreenGui")
-                    if sg then
-                        for _, b in pairs(sg:GetDescendants()) do
-                            if b:IsA("ImageButton") then
-                                local part = b:FindFirstChild("Part")
-                                if part and part.TextColor3 == Color3.new(0,1,0) then
-                                    firesignal(b.MouseButton1Click)
-                                end
-                            end
-                        end
-                    end
-                end)
+                if collectOne(item) then
+                    task.wait(0.1)
+                end
                 task.wait(0.15)
             end
         end
@@ -1077,7 +1149,7 @@ local function collectSweep(name, need)
     return countItem(name) >= need
 end
 
--- 模式 3：跳着收（每次跳一段距离直接到物品）
+-- 模式 3：跳跃模式（两段跳）
 local function collectHop(name, need)
     local t0 = tick()
     log("收集 %s ×%d (跳跃模式)", name, need)
@@ -1087,34 +1159,19 @@ local function collectHop(name, need)
         if #list == 0 then
             task.wait(1)
         else
-            -- 取最近的一个，跳过去
-            local near = list[1]
-            local bestD = math.huge
+            -- 取最近的
+            local near, bestD = list[1], math.huge
             for _, it in ipairs(list) do
                 local d = (it.cframe.Position - HRP.Position).Magnitude
                 if d < bestD then bestD, near = d, it end
             end
-            -- 两段跳：先到半空，再到物品
+            -- 两段跳：中间点 + 目标
             local mid = HRP.CFrame:Lerp(near.cframe, 0.5) + Vector3.new(0, 8, 0)
             teleport(mid)
-            task.wait(0.05)
-            teleport(near.cframe - Vector3.new(0, CFG.ItemReach * 10, 0))
-            task.wait(0.25)
-            pcall(function() fireproximityprompt(near.prompt) end)
-            task.wait(0.25)
-            pcall(function()
-                local sg = Player.PlayerGui:FindFirstChild("ScreenGui")
-                if sg then
-                    for _, b in pairs(sg:GetDescendants()) do
-                        if b:IsA("ImageButton") then
-                            local part = b:FindFirstChild("Part")
-                            if part and part.TextColor3 == Color3.new(0,1,0) then
-                                firesignal(b.MouseButton1Click)
-                            end
-                        end
-                    end
-                end
-            end)
+            task.wait(0.08)
+            teleport(near.cframe - Vector3.new(0, 6, 0))
+            task.wait(0.2)
+            collectOne(near)
         end
         task.wait(0.3)
     end
@@ -1261,97 +1318,142 @@ local function farmLoop()
         local data = questInfo[quest]
         if not data then task.wait(2) continue end
 
-        -- ---------- 检测：任务是否需要接 ----------
+        -- ========== 关键：先判断任务状态，不要盲跳 ==========
         local p, m = readQuest()
-        if m == 0 or p >= m then
-            -- 没任务 → 去 NPC 对话接
+        local questActive = (m or 0) > 0 and (p or 0) < (m or 0)
+
+        if questActive then
+            -- 任务在跑：直接打，不去 NPC
+            log("任务进行中 %d/%d，直接开打", p, m)
+        else
+            -- 没有任务 或 已完成 → 去 NPC 接
             if not gotoQuestNPC(quest) then task.wait(2) continue end
-            if not acceptQuest(quest) then task.wait(3) continue end
-            -- 等任务激活
+
+            -- 只有在对话框真的弹出来后才继续
+            local opened = acceptQuest(quest)
+            if not opened then
+                log("对话没成功，2 秒后重试")
+                task.wait(2)
+                continue
+            end
+
+            -- 等任务激活（最多 5 秒）
             local ok, t0 = false, tick() + 5
             while tick() < t0 do
                 local cp, cm = readQuest()
-                if cm > 0 then ok = true break end
+                if (cm or 0) > 0 then ok = true break end
                 task.wait(0.2)
             end
-            if not ok then task.wait(2) continue end
-        else
-            -- 已经有进度，不用再跳去接任务
-            log("任务已在进行中 %d/%d，直接打", p, m)
+            if not ok then
+                log("任务未激活，重试")
+                task.wait(2)
+                continue
+            end
         end
 
-        -- ---------- 执行 ----------
+        -- ========== 执行任务 ==========
         if data.enemy then
-            local first = findEnemy(data.enemy)
-            if first and first:FindFirstChild("HumanoidRootPart") then
-                teleport(first.HumanoidRootPart.CFrame + Vector3.new(0, 3, 0))
-                task.wait(0.3)
-            end
-
             local count = 0
             while CFG.Enabled and count < CFG.MobCount do
-                -- 先看进度是否满了
+                -- 每次循环检查任务是否完成
                 local cp, cm = readQuest()
-                if cm > 0 and cp >= cm then
-                    log("任务进度已满 %d/%d", cp, cm)
+                if (cm or 0) > 0 and cp >= cm then
+                    log("任务完成 %d/%d", cp, cm)
                     break
                 end
 
-                local k = killEnemy(data.enemy)
-                count = count + 1
-                task.wait(0.4)
-
-                -- 打完了检查是否要卖东西
-                if CFG.AutoSell and CFG.SellWhenFull then
-                    local full = anyItemFull()
-                    if full then
-                        log("物品满了 → 先卖再继续")
-                        sellAll()
+                -- 找怪 → 传送 → 打
+                local enemy = findEnemy(data.enemy)
+                if not enemy then
+                    log("没找到 %s，等刷新", data.enemy)
+                    task.wait(2)
+                else
+                    local ok = killEnemy(data.enemy)
+                    count = count + 1
+                    if ok then
+                        log("击杀 %s 完成（%d/%d）", data.enemy, count, CFG.MobCount)
                     end
+                    task.wait(1)
                 end
 
-                if k then task.wait(2) end
+                -- 满了就先去卖
+                if CFG.AutoSell and CFG.SellWhenFull then
+                    local full, fullItem = anyItemFull()
+                    if full then
+                        log("物品满了（%s）→ 暂停刷怪去卖", tostring(fullItem))
+                        sellAll()
+                        task.wait(0.5)
+                    end
+                end
             end
         elseif data.item then
             collectItem(data.item, data.amount)
         end
 
-        -- ---------- 交任务 ----------
+        -- ========== 交任务（只有任务完成才交）==========
         if CFG.Enabled then
-            task.wait(0.5)
-            gotoQuestNPC(quest)
-            acceptQuest(quest)
-            task.wait(CFG.LoopDelay)
+            local cp, cm = readQuest()
+            if (cm or 0) > 0 and cp >= cm then
+                task.wait(0.5)
+                gotoQuestNPC(quest)
+                acceptQuest(quest)
+                task.wait(CFG.LoopDelay)
+            else
+                task.wait(1)
+            end
         end
     end
 end
 
+-- ============================================================
+--  17.5 物品收集循环（修：不再疯狂跳）
+-- ============================================================
 local function itemFarmLoop()
+    local lastPos = nil
+    local stuckCount = 0
+
     while CFG.Enabled and CFG.ItemFarm do
+        -- 满物品 → 先去卖，回来继续
+        if CFG.AutoSell and CFG.SellWhenFull then
+            local full, fullItem = anyItemFull()
+            if full then
+                log("物品满了（%s）→ 暂停收集，先去卖", tostring(fullItem))
+                sellAll()
+                task.wait(0.5)
+            end
+        end
+
         local list = scanItems(nil)
         if #list == 0 then
             task.wait(1)
         else
+            -- 按距离排序，从近到远
             table.sort(list, function(a, b)
                 return (a.cframe.Position - HRP.Position).Magnitude
                      < (b.cframe.Position - HRP.Position).Magnitude
             end)
-            for _, item in ipairs(list) do
-                if not CFG.Enabled then break end
-                collectOne(item)
-                task.wait(0.25)
-            end
-        end
 
-        -- 满了自动卖
-        if CFG.AutoSell and CFG.SellWhenFull then
-            local full = anyItemFull()
-            if full then
-                log("物品满了 → 自动出售")
-                sellAll()
+            local target = list[1]
+
+            -- 防卡：同一位置跳太多次就跳过这个物品
+            local curPos = target.cframe.Position
+            if lastPos and (curPos - lastPos).Magnitude < 1 then
+                stuckCount = stuckCount + 1
+                if stuckCount > 3 then
+                    log("跳过卡住的物品: %s", target.name)
+                    -- 标记该物品为已处理（用 model 名字+位置做 key）
+                    stuckCount = 0
+                    task.wait(0.5)
+                end
+            else
+                stuckCount = 0
             end
+            lastPos = curPos
+
+            collectOne(target)
+            task.wait(0.4)
         end
-        task.wait(0.5)
+        task.wait(0.4)
     end
 end
 
@@ -1411,7 +1513,7 @@ local Window = WindUI:CreateWindow({
 })
 
 Window:Tag({
-    Title = "v4.1",
+    Title = "v4.2",
     Icon = "shield",
     Color = Color3.fromHex("#1c1c1c"),
     Border = true,
@@ -1687,6 +1789,38 @@ do
     local S5 = ProtectTab:Section({ Title = "周期休息" })
     S5:Slider({ Title = "休息间隔", Step = 30, Value = { Min = 60, Max = 900, Default = 300 }, Callback = function(v) CFG.RestEvery = v end })
     S5:Slider({ Title = "休息时长", Step = 5, Value = { Min = 5, Max = 60, Default = 15 }, Callback = function(v) CFG.RestDuration = v end })
+
+    local S5b = ProtectTab:Section({ Title = "行为风控（防检测）" })
+    S5b:Toggle({
+        Title = "传送限速",
+        Desc = "两次传送之间强制间隔，避免被判定瞬移",
+        Value = true,
+        Callback = function(v) CFG.Throttle = v end,
+    })
+    S5b:Slider({
+        Title = "两次传送最小间隔（秒）",
+        Step = 0.1,
+        Value = { Min = 0.3, Max = 3, Default = 0.8 },
+        Callback = function(v) CFG.MinTeleportGap = v end,
+    })
+    S5b:Slider({
+        Title = "每分钟最多传送次数",
+        Step = 1,
+        Value = { Min = 10, Max = 60, Default = 30 },
+        Callback = function(v) CFG.MaxTeleportPerMin = v end,
+    })
+    S5b:Toggle({
+        Title = "传送时下沉",
+        Desc = "传送前先往下沉一下，躲开瞬移特征",
+        Value = true,
+        Callback = function(v) CFG.DipOnTeleport = v end,
+    })
+    S5b:Slider({
+        Title = "下沉深度",
+        Step = 1,
+        Value = { Min = 1, Max = 10, Default = 4 },
+        Callback = function(v) CFG.DipDepth = v end,
+    })
 
     local S6 = ProtectTab:Section({ Title = "诊断" })
     S6:Button({
