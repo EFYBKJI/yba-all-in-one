@@ -8,7 +8,7 @@
 ============================================================
 --]]
 
-local SCRIPT_VERSION = "v4.4-20261228"
+local SCRIPT_VERSION = "v4.5-20261228"
 print("[YBA] ==========================================")
 print("[YBA] YBA ALL-IN-ONE " .. SCRIPT_VERSION .. " 启动")
 print("[YBA] ==========================================")
@@ -63,6 +63,10 @@ local CFG = {
     PlayerDist  = 15,
     BackOffset  = 1.1,
     AttackDelay = 0.2,
+    -- ★ 速度（你重点要的）
+    FollowSpeed = 0.05,      -- 跟随怪的位置刷新间隔（越小越快）
+    AttackBurst = 1,         -- 每次循环攻击几次（1=正常）
+    FollowEachFrame = true,  -- 每帧都贴背（true=最快）
     LoopDelay   = 3,
     Skills      = {},
     SelectedQuest = "",
@@ -519,6 +523,39 @@ local function readQuest()
     local p = s:FindFirstChild("QuestProgress")
     local m = s:FindFirstChild("QuestMaxProgress")
     return (p and tonumber(p.Value) or 0), (m and tonumber(m.Value) or 0)
+end
+
+-- ============================================================
+--  5.05 经验读取（打一只怪 +10 exp）
+--  ----------------------------------------------------------
+--    YBA 的 PlayerStats 里通常有 Exp / Experience / Level 等字段
+--    自动探测存在的字段，读不到就返回 nil
+-- ============================================================
+local _expField = nil
+
+local function findExpField()
+    if _expField then return _expField end
+    local s = Player:FindFirstChild("PlayerStats")
+    if not s then return nil end
+    for _, name in ipairs({"Exp", "Experience", "EXP", "XP", "TotalExp"}) do
+        local f = s:FindFirstChild(name)
+        if f then _expField = f; return f end
+    end
+    return nil
+end
+
+local function getExp()
+    local f = findExpField()
+    if not f then return nil end
+    local ok, v = pcall(function() return tonumber(f.Value) end)
+    return ok and v or nil
+end
+
+-- 经验是否增加（用来判断怪有没有被打死）
+local function expIncreased(before)
+    local now = getExp()
+    if not now or not before then return false end
+    return now > before
 end
 
 -- ============================================================
@@ -1248,8 +1285,17 @@ local function killEnemy(enemyName)
         if tonumber(string.match(child.Name, "%d+")) then killed = true end
     end)
 
+    -- ★ 经验检测：打一只 +10 exp，用来判断怪打死
+    local expBefore = getExp()
+
     local startT = tick()
     while CFG.Enabled and tick() - startT < 60 and not killed do
+        -- 经验涨了 → 说明怪已经死了
+        if expIncreased(expBefore) then
+            killed = true
+            log("经验 +%d，怪已死", (getExp() or 0) - (expBefore or 0))
+            break
+        end
         -- 每次都重新找最近的活怪（不丢失目标）
         local all = findAllEnemies(enemyName)
         if #all == 0 then killed = true break end
@@ -1283,20 +1329,28 @@ local function killEnemy(enemyName)
                          - Vector3.new(0, CFG.PlayerDist, 0)
         end
 
-        if CollectionService:HasTag(best.model, "Blocking") then
-            pcall(function() RemoteEv:FireServer("InputBegan", { Input = Enum.KeyCode.R }) end)
-        else
-            pcall(function() RemoteFn:InvokeServer("Attack", "m1") end)
-        end
+        -- 攻击（可以一次打多次，用 AttackBurst 控制）
+        for _ = 1, (CFG.AttackBurst or 1) do
+            if CollectionService:HasTag(best.model, "Blocking") then
+                pcall(function() RemoteEv:FireServer("InputBegan", { Input = Enum.KeyCode.R }) end)
+            else
+                pcall(function() RemoteFn:InvokeServer("Attack", "m1") end)
+            end
 
-        for _, sk in ipairs(CFG.Skills) do
-            local kc = Enum.KeyCode[sk]
-            if kc then
-                pcall(function() RemoteEv:FireServer("InputBegan", { Input = kc }) end)
+            for _, sk in ipairs(CFG.Skills) do
+                local kc = Enum.KeyCode[sk]
+                if kc then
+                    pcall(function() RemoteEv:FireServer("InputBegan", { Input = kc }) end)
+                end
             end
         end
 
-        task.wait(PROTECT.Jitter(CFG.AttackDelay))
+        -- 跟随速度：默认走 AttackDelay，但可以按 FollowSpeed 更快刷新
+        local waitT = CFG.AttackDelay
+        if CFG.FollowEachFrame then
+            waitT = CFG.FollowSpeed or 0.05
+        end
+        task.wait(PROTECT.Jitter(waitT))
     end
 
     noclip = false
@@ -2049,7 +2103,7 @@ local Window = WindUI:CreateWindow({
 })
 
 Window:Tag({
-    Title = "v4.4",
+    Title = "v4.5",
     Icon = "shield",
     Color = Color3.fromHex("#1c1c1c"),
     Border = true,
@@ -2072,7 +2126,18 @@ do
         Value = false,
         Callback = function(v)
             CFG.Enabled = v
-            if v then task.spawn(PROTECT.Guard(farmLoop)) end
+            if v then
+                -- ★ 启动立刻跳一次（不用手动传送）
+                task.spawn(PROTECT.Guard(function()
+                    task.wait(0.3)
+                    local q = CFG.AutoLevel and pickQuest() or CFG.SelectedQuest
+                    if q and q ~= "" then
+                        log("启动刷怪 → 立刻传送到 NPC: %s", q)
+                        gotoQuestNPC(q)
+                    end
+                end))
+                task.spawn(PROTECT.Guard(farmLoop))
+            end
         end,
     })
 
@@ -2146,6 +2211,29 @@ do
         Step = 0.01,
         Value = { Min = 0.15, Max = 1, Default = 0.2 },
         Callback = function(v) CFG.AttackDelay = v end,
+    })
+
+    -- ★ 速度调节（你重点要的）
+    S2:Toggle({
+        Title = "每帧贴背（最快）",
+        Desc = "开启后攻击循环不再等 AttackDelay，改为按 FollowSpeed 刷新",
+        Value = true,
+        Callback = function(v) CFG.FollowEachFrame = v end,
+    })
+
+    S2:Slider({
+        Title = "跟随刷新间隔（秒）",
+        Desc = "越小越快，但太快可能被检测",
+        Step = 0.01,
+        Value = { Min = 0.02, Max = 0.3, Default = 0.05 },
+        Callback = function(v) CFG.FollowSpeed = v end,
+    })
+
+    S2:Slider({
+        Title = "每次循环攻击次数",
+        Step = 1,
+        Value = { Min = 1, Max = 5, Default = 1 },
+        Callback = function(v) CFG.AttackBurst = v end,
     })
 end
 
