@@ -864,285 +864,361 @@ local function itemFarmLoop()
 end
 
 -- ============================================================
--- 14. 外部 UI — Fluent
---     https://github.com/Footagesus/Fluent (深色霓虹)
+-- 14. 外部 UI — WindUI
+--     https://github.com/Footagesus/WindUI  (v1.6.x)
 -- ============================================================
-local Fluent = loadstring(game:HttpGet(
-    "https://github.com/Footagesus/Fluent/raw/main/Fluent.lua"))()
+local WindUI = loadstring(game:HttpGet(
+    "https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))()
 
-local Window = Fluent:CreateWindow({
+local Window = WindUI:CreateWindow({
     Title = "YBA ALL-IN-ONE",
-    SubTitle = "Auto Farm · Protect · Collector",
-    TabWidth = 140,
-    Size = UDim2.fromOffset(560, 420),
-    Acrylic = true,
-    Theme = "Darker",
-    MinimizeKey = Enum.KeyCode.RightShift,
+    Author = "Auto Farm · Protect · Collector",
+    Folder = "YBAAllInOne",
+    Icon = "swords",
+    NewElements = true,
+    HideSearchBar = true,
+    Size = UDim2.fromOffset(620, 460),
+    Topbar = {
+        Height = 44,
+        ButtonsType = "Mac",
+    },
+    OpenButton = {
+        Title = "YBA 面板",
+        CornerRadius = UDim.new(1, 0),
+        StrokeThickness = 2,
+        Enabled = true,
+        Draggable = true,
+        OnlyMobile = false,
+        Scale = 0.5,
+        Color = ColorSequence.new(
+            Color3.fromHex("#7C3AED"),
+            Color3.fromHex("#F43F5E")
+        ),
+    },
 })
 
-local Tabs = {
-    Farm    = Window:AddTab({ Title = "刷怪", Icon = "swords" }),
-    Item    = Window:AddTab({ Title = "物品", Icon = "package" }),
-    Protect = Window:AddTab({ Title = "防护", Icon = "shield" }),
-    Config  = Window:AddTab({ Title = "设置", Icon = "settings" }),
-}
+Window:Tag({
+    Title = "v3.1",
+    Icon = "shield",
+    Color = Color3.fromHex("#1c1c1c"),
+    Border = true,
+})
+
+-- ============ 标签页 ============
+local FarmTab    = Window:Tab({ Title = "刷怪", Icon = "solar:sword-bold",        IconShape = "Square", Border = true })
+local ItemTab    = Window:Tab({ Title = "物品", Icon = "solar:box-bold",         IconShape = "Square", Border = true })
+local ProtectTab = Window:Tab({ Title = "防护", Icon = "solar:shield-bold",      IconShape = "Square", Border = true })
+local ConfigTab  = Window:Tab({ Title = "设置", Icon = "solar:settings-bold",    IconShape = "Square", Border = true })
 
 -- ============ 刷怪页 ============
-Tabs.Farm:AddToggle("FarmToggle", {
-    Title = "启动刷怪",
-    Description = "自动传送 → 接任务 → 打怪 → 循环",
-    Default = false,
-    Callback = function(v)
-        CFG.Enabled = v
-        if v then task.spawn(PROTECT.Guard(farmLoop)) end
-    end,
-})
+do
+    local S = FarmTab:Section({ Title = "刷怪控制", Desc = "自动传送 → 接任务 → 打怪 → 循环" })
 
-Tabs.Farm:AddToggle("AutoLevel", {
-    Title = "自动按等级选任务",
-    Default = true,
-    Callback = function(v) CFG.AutoLevel = v end,
-})
+    S:Toggle({
+        Title = "启动刷怪",
+        Desc = "总开关",
+        Value = false,
+        Callback = function(v)
+            CFG.Enabled = v
+            if v then task.spawn(PROTECT.Guard(farmLoop)) end
+        end,
+    })
 
-Tabs.Farm:AddSlider("PlayerDist", {
-    Title = "下沉高度",
-    Description = "遁地深度（米）",
-    Default = 15, Min = 5, Max = 30, Rounding = 0,
-    Callback = function(v) CFG.PlayerDist = v end,
-})
+    S:Toggle({
+        Title = "自动按等级选任务",
+        Desc = "取 ≤ 当前等级的最高任务",
+        Value = true,
+        Callback = function(v) CFG.AutoLevel = v end,
+    })
 
-Tabs.Farm:AddSlider("BackOffset", {
-    Title = "替身贴背距离",
-    Default = 1.1, Min = 0.5, Max = 4, Rounding = 2,
-    Callback = function(v) CFG.BackOffset = v end,
-})
+    S:Dropdown({
+        Title = "手动选任务",
+        Values = (function()
+            local t = {}
+            for k in pairs(questInfo) do table.insert(t, k) end
+            return t
+        end)(),
+        Value = nil,
+        AllowNone = true,
+        Callback = function(v)
+            if v then CFG.SelectedQuest = v; CFG.AutoLevel = false end
+        end,
+    })
 
-Tabs.Farm:AddSlider("MobCount", {
-    Title = "每轮打几只",
-    Default = 5, Min = 1, Max = 20, Rounding = 0,
-    Callback = function(v) CFG.MobCount = v end,
-})
+    S:Button({
+        Title = "传送到任务 NPC",
+        Icon = "target",
+        Justify = "Center",
+        Callback = function()
+            local q = CFG.AutoLevel and pickQuest() or CFG.SelectedQuest
+            if q then gotoQuestNPC(q) end
+        end,
+    })
 
-Tabs.Farm:AddSlider("AttackDelay", {
-    Title = "攻击间隔（秒）",
-    Description = "低于 0.15 容易被检测",
-    Default = 0.2, Min = 0.15, Max = 1, Rounding = 2,
-    Callback = function(v) CFG.AttackDelay = v end,
-})
+    S:Button({
+        Title = "立即对话",
+        Icon = "message-circle",
+        Justify = "Center",
+        Callback = function()
+            local q = CFG.AutoLevel and pickQuest() or CFG.SelectedQuest
+            if q then acceptQuest(q) end
+        end,
+    })
 
-Tabs.Farm:AddDropdown("QuestSelect", {
-    Title = "手动选任务",
-    Values = (function()
-        local t = {}
-        for k in pairs(questInfo) do table.insert(t, k) end
-        return t
-    end)(),
-    Multi = false,
-    Default = "",
-    Callback = function(v) CFG.SelectedQuest = v; CFG.AutoLevel = false end,
-})
+    local S2 = FarmTab:Section({ Title = "战斗参数", Desc = "遁地 / 贴背 / 攻击节奏" })
 
-Tabs.Farm:AddButton({
-    Title = "📡 传送到任务 NPC",
-    Callback = function()
-        local q = CFG.AutoLevel and pickQuest() or CFG.SelectedQuest
-        if q then gotoQuestNPC(q) end
-    end,
-})
+    S2:Slider({
+        Title = "下沉高度",
+        Desc = "遁地深度（米）",
+        Step = 1,
+        Value = { Min = 5, Max = 30, Default = 15 },
+        Callback = function(v) CFG.PlayerDist = v end,
+    })
 
-Tabs.Farm:AddButton({
-    Title = "💬 立即对话",
-    Callback = function()
-        local q = CFG.AutoLevel and pickQuest() or CFG.SelectedQuest
-        if q then acceptQuest(q) end
-    end,
-})
+    S2:Slider({
+        Title = "替身贴背距离",
+        Step = 0.1,
+        Value = { Min = 0.5, Max = 4, Default = 1.1 },
+        Callback = function(v) CFG.BackOffset = v end,
+    })
 
--- ============ 物品页 ============
-Tabs.Item:AddToggle("ItemFarm", {
-    Title = "启动自动收集",
-    Description = "按下方勾选项收集",
-    Default = false,
-    Callback = function(v)
-        CFG.ItemFarm = v
-        if v then task.spawn(PROTECT.Guard(itemFarmLoop)) end
-    end,
-})
+    S2:Slider({
+        Title = "每轮打几只",
+        Step = 1,
+        Value = { Min = 1, Max = 20, Default = 5 },
+        Callback = function(v) CFG.MobCount = v end,
+    })
 
-Tabs.Item:AddSlider("ItemTimeout", {
-    Title = "单件超时（秒）",
-    Default = 120, Min = 30, Max = 300, Rounding = 0,
-    Callback = function(v) CFG.ItemTimeout = v end,
-})
-
-Tabs.Item:AddSection("收集开关（关闭 = 不捡）")
-
-for name, cap in pairs(ITEM_CAPS) do
-    Tabs.Item:AddToggle("item_" .. name, {
-        Title = name,
-        Description = ("上限 %d"):format(cap),
-        Default = true,
-        Callback = function(v) WANT[name] = v end,
+    S2:Slider({
+        Title = "攻击间隔（秒）",
+        Desc = "低于 0.15 容易被检测",
+        Step = 0.01,
+        Value = { Min = 0.15, Max = 1, Default = 0.2 },
+        Callback = function(v) CFG.AttackDelay = v end,
     })
 end
 
-Tabs.Item:AddButton({
-    Title = "🔍 扫描当前可捡物品",
-    Callback = function()
-        local list = scanItems(nil)
-        log("可捡 %d 件：", #list)
-        for _, it in ipairs(list) do
-            log("  - %s @ %s", it.name, tostring(it.cframe.Position))
-        end
-    end,
-})
+-- ============ 物品页 ============
+do
+    local S = ItemTab:Section({ Title = "自动收集", Desc = "按下方勾选项收集" })
 
-Tabs.Item:AddButton({
-    Title = "📦 一次性收集所有勾选项",
-    Callback = function()
-        task.spawn(function() collectAllWanted() end)
-    end,
-})
+    S:Toggle({
+        Title = "启动自动收集",
+        Value = false,
+        Callback = function(v)
+            CFG.ItemFarm = v
+            if v then task.spawn(PROTECT.Guard(itemFarmLoop)) end
+        end,
+    })
+
+    S:Slider({
+        Title = "单件超时（秒）",
+        Step = 10,
+        Value = { Min = 30, Max = 300, Default = 120 },
+        Callback = function(v) CFG.ItemTimeout = v end,
+    })
+
+    S:Button({
+        Title = "扫描当前可捡物品",
+        Icon = "search",
+        Justify = "Center",
+        Callback = function()
+            local list = scanItems(nil)
+            log("可捡 %d 件：", #list)
+            for _, it in ipairs(list) do
+                log("  - %s @ %s", it.name, tostring(it.cframe.Position))
+            end
+        end,
+    })
+
+    S:Button({
+        Title = "一次性收集所有勾选项",
+        Icon = "package",
+        Justify = "Center",
+        Callback = function()
+            task.spawn(function() collectAllWanted() end)
+        end,
+    })
+
+    -- 物品开关（每项一个 Section 下 Toggle）
+    local items = {}
+    for name in pairs(ITEM_CAPS) do table.insert(items, name) end
+    table.sort(items)
+
+    local S2 = ItemTab:Section({
+        Title = "收集开关",
+        Desc = "关闭 = 不捡（共 " .. #items .. " 种）",
+        Box = true,
+        Opened = true,
+    })
+
+    for _, name in ipairs(items) do
+        S2:Toggle({
+            Title = name,
+            Desc = ("上限 %d"):format(ITEM_CAPS[name]),
+            Value = true,
+            Callback = function(v) WANT[name] = v end,
+        })
+    end
+end
 
 -- ============ 防护页 ============
-Tabs.Protect:AddToggle("ProtectToggle", {
-    Title = "🛡️ 防风总开关",
-    Description = "关闭后所有防护失效",
-    Default = true,
-    Callback = function(v)
-        CFG.Protect = v
-        log("防护：%s", v and "开启" or "关闭")
-    end,
-})
+do
+    local S = ProtectTab:Section({ Title = "总开关", Desc = "关闭后所有防护失效" })
 
-Tabs.Protect:AddToggle("AntiAfkToggle", {
-    Title = "反挂机（反 AFK）",
-    Description = "Idled 自动响应 + 定时微动",
-    Default = true,
-    Callback = function(v) CFG.AntiAfk = v end,
-})
+    S:Toggle({
+        Title = "防风总开关",
+        Desc = "被踢回归 / 反 AFK / 静音报错 / 随机化",
+        Value = true,
+        Callback = function(v)
+            CFG.Protect = v
+            log("防护：%s", v and "开启" or "关闭")
+        end,
+    })
 
-Tabs.Protect:AddSlider("AntiAfkMin", {
-    Title = "反 AFK 最小间隔（秒）",
-    Default = 25, Min = 10, Max = 60, Rounding = 0,
-    Callback = function(v) CFG.AntiAfkMin = v end,
-})
+    S:Toggle({
+        Title = "行为随机化",
+        Desc = "攻击间隔 ±35% 抖动",
+        Value = true,
+        Callback = function(v) CFG.Jitter = v and 0.35 or 0 end,
+    })
 
-Tabs.Protect:AddSlider("AntiAfkMax", {
-    Title = "反 AFK 最大间隔（秒）",
-    Default = 45, Min = 30, Max = 120, Rounding = 0,
-    Callback = function(v) CFG.AntiAfkMax = v end,
-})
+    S:Toggle({
+        Title = "隐藏脚本特征",
+        Desc = "getgenv / getcallingscript 屏蔽",
+        Value = true,
+        Callback = function(v) CFG.HideTrace = v end,
+    })
 
-Tabs.Protect:AddToggle("AutoRejoinToggle", {
-    Title = "被踢自动回归",
-    Description = "检测到踢出/掉线后自动重连",
-    Default = true,
-    Callback = function(v) CFG.AutoRejoin = v end,
-})
+    local S2 = ProtectTab:Section({ Title = "反挂机", Desc = "Idled 自动响应 + 定时微动" })
+    S2:Toggle({
+        Title = "反 AFK",
+        Value = true,
+        Callback = function(v) CFG.AntiAfk = v end,
+    })
+    S2:Slider({
+        Title = "最小间隔（秒）",
+        Step = 5,
+        Value = { Min = 10, Max = 60, Default = 25 },
+        Callback = function(v) CFG.AntiAfkMin = v end,
+    })
+    S2:Slider({
+        Title = "最大间隔（秒）",
+        Step = 5,
+        Value = { Min = 30, Max = 120, Default = 45 },
+        Callback = function(v) CFG.AntiAfkMax = v end,
+    })
 
-Tabs.Protect:AddDropdown("RejoinMode", {
-    Title = "回归方式",
-    Values = { "rejoin - 原地重连", "hop - 换服务器", "place - 回主游戏" },
-    Multi = false,
-    Default = "hop - 换服务器",
-    Callback = function(v)
-        CFG.RejoinMode = v:match("^(%w+)") or "rejoin"
-    end,
-})
+    local S3 = ProtectTab:Section({ Title = "被踢自动回归", Desc = "检测到踢出/掉线后自动重连" })
+    S3:Toggle({
+        Title = "被踢自动回归",
+        Value = true,
+        Callback = function(v) CFG.AutoRejoin = v end,
+    })
+    S3:Dropdown({
+        Title = "回归方式",
+        Values = {
+            { Title = "rejoin - 原地重连", Callback = function() CFG.RejoinMode = "rejoin" end },
+            { Title = "hop - 换服务器",      Callback = function() CFG.RejoinMode = "hop"    end },
+            { Title = "place - 回主游戏",   Callback = function() CFG.RejoinMode = "place"  end },
+        },
+        Value = nil,
+        AllowNone = true,
+    })
+    S3:Slider({
+        Title = "重连上限",
+        Desc = "防死循环被踢",
+        Step = 1,
+        Value = { Min = 5, Max = 50, Default = 20 },
+        Callback = function(v) CFG.MaxRejoin = v end,
+    })
+    S3:Slider({
+        Title = "重连延迟（秒）",
+        Step = 1,
+        Value = { Min = 1, Max = 15, Default = 3 },
+        Callback = function(v) CFG.RejoinDelay = v end,
+    })
 
-Tabs.Protect:AddSlider("MaxRejoin", {
-    Title = "重连上限",
-    Description = "防止死循环被踢",
-    Default = 20, Min = 5, Max = 50, Rounding = 0,
-    Callback = function(v) CFG.MaxRejoin = v end,
-})
+    local S4 = ProtectTab:Section({ Title = "静音 / 崩溃保护", Desc = "吞掉报错弹窗" })
+    S4:Toggle({
+        Title = "静音错误",
+        Desc = "吞掉 error / warn",
+        Value = true,
+        Callback = function(v) CFG.MuteErrors = v end,
+    })
+    S4:Toggle({
+        Title = "拦截崩溃弹窗",
+        Desc = "FuncLib.pcall",
+        Value = true,
+        Callback = function(v) CFG.MuteFuncLib = v end,
+    })
 
-Tabs.Protect:AddSlider("RejoinDelay", {
-    Title = "重连延迟（秒）",
-    Default = 3, Min = 1, Max = 15, Rounding = 0,
-    Callback = function(v) CFG.RejoinDelay = v end,
-})
+    local S5 = ProtectTab:Section({ Title = "周期休息", Desc = "降低行为特征" })
+    S5:Slider({
+        Title = "休息间隔（秒）",
+        Step = 30,
+        Value = { Min = 60, Max = 900, Default = 300 },
+        Callback = function(v) CFG.RestEvery = v end,
+    })
+    S5:Slider({
+        Title = "休息时长（秒）",
+        Step = 5,
+        Value = { Min = 5, Max = 60, Default = 15 },
+        Callback = function(v) CFG.RestDuration = v end,
+    })
 
-Tabs.Protect:AddToggle("MuteErrorsToggle", {
-    Title = "静音错误",
-    Description = "吞掉 error / warn 弹窗",
-    Default = true,
-    Callback = function(v) CFG.MuteErrors = v end,
-})
-
-Tabs.Protect:AddToggle("MuteFuncLibToggle", {
-    Title = "拦截崩溃弹窗",
-    Description = "FuncLib.pcall 崩溃提示",
-    Default = true,
-    Callback = function(v) CFG.MuteFuncLib = v end,
-})
-
-Tabs.Protect:AddToggle("HideTraceToggle", {
-    Title = "隐藏脚本特征",
-    Description = "getgenv / getcallingscript 屏蔽",
-    Default = true,
-    Callback = function(v) CFG.HideTrace = v end,
-})
-
-Tabs.Protect:AddToggle("JitterToggle", {
-    Title = "行为随机化",
-    Description = "攻击间隔 ±35% 抖动",
-    Default = true,
-    Callback = function(v) CFG.Jitter = v and 0.35 or 0 end,
-})
-
-Tabs.Protect:AddSlider("RestEvery", {
-    Title = "休息间隔（秒）",
-    Default = 300, Min = 60, Max = 900, Rounding = 0,
-    Callback = function(v) CFG.RestEvery = v end,
-})
-
-Tabs.Protect:AddSlider("RestDuration", {
-    Title = "休息时长（秒）",
-    Default = 15, Min = 5, Max = 60, Rounding = 0,
-    Callback = function(v) CFG.RestDuration = v end,
-})
-
-Tabs.Protect:AddButton({
-    Title = "🧪 立即测试防护",
-    Callback = function()
-        log("防护总开关=%s 反AFK=%s 自动回归=%s 模式=%s",
-            tostring(CFG.Protect), tostring(CFG.AntiAfk),
-            tostring(CFG.AutoRejoin), CFG.RejoinMode)
-    end,
-})
-
-Tabs.Protect:AddButton({
-    Title = "📋 查看错误日志",
-    Callback = function()
-        local n = PROTECT.DumpErrors()
-        log("共 %d 条", n)
-    end,
-})
+    local S6 = ProtectTab:Section({ Title = "诊断", Desc = "测试 / 日志" })
+    S6:Button({
+        Title = "立即测试防护",
+        Icon = "flask-conical",
+        Justify = "Center",
+        Callback = function()
+            log("防护总开关=%s 反AFK=%s 自动回归=%s 模式=%s",
+                tostring(CFG.Protect), tostring(CFG.AntiAfk),
+                tostring(CFG.AutoRejoin), CFG.RejoinMode)
+        end,
+    })
+    S6:Button({
+        Title = "查看错误日志",
+        Icon = "file-text",
+        Justify = "Center",
+        Callback = function()
+            local n = PROTECT.DumpErrors()
+            log("共 %d 条", n)
+        end,
+    })
+end
 
 -- ============ 设置页 ============
-Tabs.Config:AddSection("信息")
+do
+    local S = ConfigTab:Section({ Title = "关于", Desc = "YBA ALL-IN-ONE" })
+    S:Section({
+        Title = "自动刷怪 · 物品收集 · 反检测防护",
+        TextSize = 16,
+        TextTransparency = 0.35,
+    })
+    S:Section({
+        Title = "参考 WHITE-HUB-V2 真实实现\nUI 用 WindUI (v1.6.x)\n快捷键：右上角按钮开关窗口",
+        TextSize = 14,
+        TextTransparency = 0.45,
+    })
 
-Tabs.Config:AddParagraph({
-    Title = "YBA ALL-IN-ONE",
-    Content = "自动刷怪 · 物品收集 · 反检测防护\n参考 WHITE-HUB-V2 真实实现",
-})
+    ConfigTab:Button({
+        Title = "重置所有防护默认值",
+        Icon = "rotate-ccw",
+        Justify = "Center",
+        Callback = function()
+            CFG.Protect = true
+            CFG.AntiAfk = true
+            CFG.AutoRejoin = true
+            CFG.MuteErrors = true
+            CFG.MuteFuncLib = true
+            CFG.HideTrace = true
+            CFG.Jitter = 0.35
+            CFG.RejoinMode = "hop"
+            log("已重置")
+        end,
+    })
+end
 
-Tabs.Config:AddButton({
-    Title = "🔄 重置所有防护默认值",
-    Callback = function()
-        CFG.Protect = true
-        CFG.AntiAfk = true
-        CFG.AutoRejoin = true
-        CFG.MuteErrors = true
-        CFG.MuteFuncLib = true
-        CFG.HideTrace = true
-        CFG.Jitter = 0.35
-        CFG.RejoinMode = "hop"
-        log("已重置")
-    end,
-})
-
-Window:SelectTab(1)
-log("加载完成 · UI 已就绪 (RightShift 最小化)")
+log("加载完成 · WindUI 已就绪")
