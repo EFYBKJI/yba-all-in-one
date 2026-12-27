@@ -8,7 +8,15 @@
 ============================================================
 --]]
 
+-- 版本号：控制台最先打印，用于确认执行器加载的是哪一版
+local SCRIPT_VERSION = "v3.2-20261228"
+print("[YBA] ==========================================")
+print("[YBA] YBA ALL-IN-ONE " .. SCRIPT_VERSION .. " 启动")
+print("[YBA] ==========================================")
+
 repeat task.wait(1) until game:IsLoaded()
+
+-- 注意：这里**不做任何静音**。启动阶段所有报错直接可见。
 
 local Players           = game:GetService("Players")
 local Workspace         = game:GetService("Workspace")
@@ -878,28 +886,44 @@ end
 -- ============================================================
 local WINDUI_URL = "https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"
 
-print("[YBA] 正在加载 WindUI: " .. WINDUI_URL)
+print("[YBA] [1/4] 开始加载 WindUI: " .. WINDUI_URL)
 
-local windOk, WindUI = pcall(function()
-    local src = game:HttpGet(WINDUI_URL)
-    if type(src) ~= "string" or #src < 1000 then
-        error("WindUI 源码长度异常: " .. tostring(type(src) == "string" and #src or src))
-    end
-    if src:sub(1, 15):find("<!DOCTYPE") or src:find("404: Not Found", 1, true) then
-        error("WindUI 地址返回了 HTML/404（地址失效或被拦截）")
-    end
-    local fn, cerr = loadstring(src)
-    if not fn then error("WindUI 编译失败: " .. tostring(cerr)) end
-    return fn()
+-- 先取源码（带超时保护，避免 HttpGet 卡死无输出）
+local windSrc = nil
+local done = false
+task.spawn(function()
+    local ok, r = pcall(game.HttpGet, game, WINDUI_URL)
+    if ok then windSrc = r end
+    done = true
 end)
 
-if not windOk or not WindUI then
-    print("[YBA][FATAL] WindUI 加载失败 → " .. tostring(WindUI))
-    print("[YBA][FATAL] 以下是完整报错，未静音；请把这段发给作者")
-    error(WindUI)
+local waited = 0
+while not done and waited < 30 do
+    task.wait(0.5); waited = waited + 0.5
 end
 
-print("[YBA] WindUI 加载成功，版本: " .. tostring(WindUI.Version or "?"))
+if not done then
+    error("[YBA][FATAL] WindUI 下载超时 30s（网络/加速器问题）")
+end
+if type(windSrc) ~= "string" or #windSrc < 1000 then
+    error("[YBA][FATAL] WindUI 源码异常，长度: " .. tostring(type(windSrc) == "string" and #windSrc or windSrc))
+end
+if windSrc:sub(1, 15):find("<!DOCTYPE") or windSrc:find("404: Not Found", 1, true) then
+    error("[YBA][FATAL] WindUI 地址返回 HTML/404 — 地址失效或被拦截")
+end
+print("[YBA] [2/4] 下载完成，大小: " .. #windSrc .. " 字节")
+
+local windFn, windErr = loadstring(windSrc)
+if not windFn then
+    error("[YBA][FATAL] WindUI 编译失败: " .. tostring(windErr))
+end
+print("[YBA] [3/4] 编译通过，开始执行")
+
+local WindUI = windFn()
+if not WindUI then
+    error("[YBA][FATAL] WindUI 执行返回 nil")
+end
+print("[YBA] [4/4] WindUI 就绪，版本: " .. tostring(WindUI.Version or "?"))
 
 local Window = WindUI:CreateWindow({
     Title = "YBA ALL-IN-ONE",
