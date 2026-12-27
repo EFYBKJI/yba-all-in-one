@@ -3,7 +3,7 @@
   YBA ALL-IN-ONE  ·  Auto Farm + Protect + Item Collector
   ----------------------------------------------------------
   参考: WHITE-HUB-V2 (CombatFarm.lua / Farm.lua / AutoPrestige.lua)
-  UI  : Fluent (外部库) — 深色霓虹主题
+  UI  : WindUI (外部库) — 深色霓虹主题
   结构: ① 基础 ② 防护模块 ③ 任务/传送/对话 ④ 打怪 ⑤ 物品 ⑥ UI
 ============================================================
 --]]
