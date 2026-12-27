@@ -8,7 +8,7 @@
 ============================================================
 --]]
 
-local SCRIPT_VERSION = "v4.2-20261228"
+local SCRIPT_VERSION = "v4.3-20261228"
 print("[YBA] ==========================================")
 print("[YBA] YBA ALL-IN-ONE " .. SCRIPT_VERSION .. " 启动")
 print("[YBA] ==========================================")
@@ -98,6 +98,10 @@ local CFG = {
     Jitter      = 0.35,
     RestEvery   = 300,
     RestDuration= 15,
+
+    -- 平滑飞行（照抄 MYSCRIPT 的 VIRTUAL CFRAME BYPASS）
+    UseFly      = true,      -- 用 TweenService 平滑飞行代替瞬移
+    FlySpeed    = 150,       -- 飞行速度 studs/s（默认 150，MYSCRIPT 同款）
 
     -- 行为风控（防被检测违规踢）
     Throttle    = true,      -- 限速：两次传送之间要有间隔
@@ -452,9 +456,134 @@ local function readQuest()
     return (p and tonumber(p.Value) or 0), (m and tonumber(m.Value) or 0)
 end
 
+-- ============================================================
+--  5.1 传送：虚拟 CFrame 平滑飞行（照抄 MYSCRIPT 的 bypass 方案）
+--      ----------------------------------------------------------
+--      为什么不用瞬移：瞬移（直接改 HRP.CFrame）会被服务端的位置
+--      校验判定为"异常位移"。MYSCRIPT 的做法是用 TweenService 在
+--      一个 CFrameValue 上做线性插值，然后每帧 Heartbeat 把 HRP
+--      贴到插值结果上 —— 位移是连续的，不触发瞬移检测。
+-- ============================================================
+
+local _flight = nil          -- 当前飞行状态
+local _bannedCoords = {}     -- 已捡过的坐标（防重复传送）
+local BAN_TTL = 45           -- 黑名单 45 秒过期（照抄 MYSCRIPT）
+local _lastCacheRefresh = 0
+local CACHE_REFRESH_INTERVAL = 1.25
+
+local TweenService = game:GetService("TweenService")
+
+-- 清理飞行
+local function cleanupFlight()
+    if not _flight then return end
+    pcall(function() if _flight.tween then _flight.tween:Cancel() end end)
+    pcall(function() if _flight.conn then _flight.conn:Disconnect() end end)
+    pcall(function() if _flight.cframeValue then _flight.cframeValue:Destroy() end end)
+    _flight = nil
+end
+
+-- 坐标黑名单（防重复跳同一个点）
+local function banCoord(pos)
+    table.insert(_bannedCoords, { pos = pos, time = tick() })
+end
+
+local function isCoordBanned(pos)
+    local now = tick()
+    for i = #_bannedCoords, 1, -1 do
+        if now - _bannedCoords[i].time > BAN_TTL then
+            table.remove(_bannedCoords, i)
+        end
+    end
+    for _, e in ipairs(_bannedCoords) do
+        if (pos - e.pos).Magnitude < 3 then return true end
+    end
+    return false
+end
+
+-- 速度（studs/s）—— 照抄 MYSCRIPT 的 FlySpeed 概念
+local function getFlySpeed()
+    return CFG.FlySpeed or 150
+end
+
+-- ★ 核心：平滑飞过去（不瞬移）
+--    返回 true = 到了
+local function flyTo(targetCF, timeout)
+    if not HRP or not targetCF then return false end
+
+    cleanupFlight()
+
+    local char = Player.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+
+    local cframeValue = Instance.new("CFrameValue")
+    cframeValue.Name = "YBA_VirtualCFrame"
+    cframeValue.Value = hrp.CFrame
+    cframeValue.Parent = Player
+
+    local dist = (targetCF.Position - hrp.Position).Magnitude
+    local travelTime = math.max(dist / getFlySpeed(), 0.05)
+
+    local tween = TweenService:Create(
+        cframeValue,
+        TweenInfo.new(travelTime, Enum.EasingStyle.Linear),
+        { Value = targetCF }
+    )
+
+    local conn = RunService.Heartbeat:Connect(function()
+        if not char or not char.Parent then return end
+        local curHRP = char:FindFirstChild("HumanoidRootPart")
+        if not curHRP or not cframeValue.Parent then return end
+
+        curHRP.CFrame = cframeValue.Value
+        -- 清零速度：否则角色会继续滑
+        curHRP.AssemblyLinearVelocity  = Vector3.zero
+        curHRP.AssemblyAngularVelocity = Vector3.zero
+
+        -- noclip：飞行中穿墙
+        for _, part in ipairs(char:GetDescendants()) do
+            if part:IsA("BasePart") and part ~= curHRP then
+                part.CanCollide = false
+            end
+        end
+    end)
+
+    _flight = { cframeValue = cframeValue, tween = tween, conn = conn }
+
+    local finished = false
+    tween.Completed:Once(function() finished = true end)
+    tween:Play()
+
+    local t0 = tick()
+    local maxWait = timeout or (travelTime + 5)
+
+    while not finished do
+        if tick() - t0 > maxWait then
+            cleanupFlight()
+            return false
+        end
+        if not _flight then return false end
+        local cur = Player.Character
+        if not cur or not cur:FindFirstChild("HumanoidRootPart") then
+            cleanupFlight()
+            return false
+        end
+        RunService.Heartbeat:Wait()
+    end
+
+    cleanupFlight()
+    return true
+end
+
+-- 普通传送（保留给"直接跳"用；内部已改成飞行）
 local function teleport(cf)
     if not HRP or not cf then return false end
-    -- 走 PROTECT 的限速传送
+    -- 用平滑飞行替代瞬移
+    if CFG.UseFly ~= false then
+        return flyTo(cf)
+    end
+
+    -- 回退：老的限速瞬移
     if PROTECT and PROTECT.Teleport then
         return PROTECT.Teleport(cf)
     end
@@ -990,6 +1119,19 @@ end
 -- ============================================================
 --  13. 物品扫描（3 重过滤：真物品 / 已勾选 / 未到上限）
 -- ============================================================
+-- 物品是否"坏"（照抄 MYSCRIPT 的 isInvalidItemPart）
+local function isInvalidItemPart(obj)
+    if not obj then return true end
+    local cur = obj
+    while cur and cur ~= Workspace do
+        if cur:IsA("Backpack") then return true end
+        if cur:IsA("Model") and cur:FindFirstChildOfClass("Humanoid") then return true end
+        cur = cur.Parent
+    end
+    return false
+end
+
+-- 扫描可捡物品（照抄 MYSCRIPT 的 resolveItemFromPrompt + getNearestItem）
 local function scanItems(nameFilter)
     local out = {}
     local spawns = Workspace:FindFirstChild("Item_Spawns")
@@ -1006,9 +1148,23 @@ local function scanItems(nameFilter)
             local objName = prompt.ObjectText
             if nameFilter and objName ~= nameFilter then return end
             if not nameFilter and not WANT[objName] then return end
-            -- 关键：MaxActivationDistance == 8 才是真物品
+
+            -- 关键：MaxActivationDistance == 8 才是真物品（防诱饵）
             if prompt.MaxActivationDistance ~= 8 then return end
 
+            -- MYSCRIPT 的过滤：透明物品不捡
+            if mesh.Transparency >= 1 then return end
+
+            -- MYSCRIPT 的过滤：prompt 必须 enabled
+            if not prompt.Enabled then return end
+
+            -- MYSCRIPT 的过滤：在背包里或在 NPC 身上的不算
+            if isInvalidItemPart(model) then return end
+
+            -- MYSCRIPT 的过滤：坐标黑名单（刚捡过的）
+            if isCoordBanned(mesh.Position) then return end
+
+            -- 上限检查
             local info = ITEM_CAPS[objName]
             if info and countItem(objName) >= info.cap then return end
 
@@ -1026,44 +1182,75 @@ end
 -- ============================================================
 --  14. 收一个物品
 -- ============================================================
+-- 拾取单个物品 —— 照抄 MYSCRIPT 的 moveToItemAndPickup
 local function collectOne(item)
-    -- 先确认物品还在（可能被别人捡了 / 消失）
+    -- ① 校验物品还活着（可能被别人捡了 / 消失）
     local mesh = item.model and item.model:FindFirstChild("MeshPart")
     local prompt = item.model and item.model:FindFirstChild("ProximityPrompt")
     if not mesh or not prompt or not item.model.Parent then
         return false
     end
 
+    -- ② 坐标黑名单：同一个位置 45 秒内不再跳（防"一直跳"）
+    if isCoordBanned(mesh.Position) then
+        return false
+    end
+
     local oldPos = HRP.CFrame
     local got = false
-
     local gotConn
     if Player.Backpack then
         gotConn = Player.Backpack.ChildAdded:Connect(function() got = true end)
     end
 
-    -- 用 prompt 的实际位置，而不是缓存的 cframe
-    local targetCF = mesh.CFrame
-    teleport(targetCF - Vector3.new(0, 6, 0))
-    task.wait(0.25)
+    -- ③ 平滑飞过去（不瞬移）
+    local targetCF = CFrame.new(mesh.Position + Vector3.new(0, 1.2, 0))
+    local arrived = flyTo(targetCF, 8)
 
-    -- 先 fireproximityprompt
-    pcall(function() fireproximityprompt(prompt) end)
-    task.wait(0.2)
+    if not arrived then
+        if gotConn then gotConn:Disconnect() end
+        return false
+    end
 
-    -- 如果没弹出来，长按 E 试一次
-    if not got then
+    -- ④ 到达后锚定 + 清零速度（照抄 MYSCRIPT）
+    local char = Player.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if hrp then
+        hrp.Anchored = true
+        hrp.CFrame = targetCF
+        hrp.AssemblyLinearVelocity  = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+    end
+    task.wait(0.35)
+
+    -- ⑤ 强制 prompt 属性（照抄 MYSCRIPT）
+    pcall(function()
+        prompt.RequiresLineOfSight = false
+        prompt.HoldDuration = 0
+    end)
+
+    -- ⑥ 触发
+    pcall(function() fireproximityprompt(prompt, 0) end)
+    task.wait(0.15)
+
+    if hrp then hrp.Anchored = false end
+
+    -- ⑦ 确认是否拿到（prompt 消失 = 拿到了）
+    local pickedUp = not prompt:IsDescendantOf(workspace)
+    if not pickedUp and not got then
+        -- 兜底：长按 E
         pcall(function()
             VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
         end)
-        task.wait(0.3)
+        task.wait(0.25)
         pcall(function()
             VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
         end)
         task.wait(0.2)
+        pickedUp = not prompt:IsDescendantOf(workspace) or got
     end
 
-    -- 确认框：绿字按钮
+    -- ⑧ 确认框：绿字按钮
     local screenGui = Player.PlayerGui:FindFirstChild("ScreenGui")
     if screenGui then
         for _, btn in pairs(screenGui:GetDescendants()) do
@@ -1072,10 +1259,7 @@ local function collectOne(item)
                 if part and part.TextColor3 == Color3.new(0, 1, 0) then
                     for _ = 1, 5 do
                         pcall(function()
-                            firesignal(btn.MouseEnter)
-                            firesignal(btn.MouseButton1Up)
                             firesignal(btn.MouseButton1Click)
-                            firesignal(btn.Activated)
                         end)
                         task.wait(0.1)
                         if not Player.PlayerGui:FindFirstChild("ScreenGui") then break end
@@ -1085,12 +1269,15 @@ local function collectOne(item)
         end
     end
 
-    task.wait(0.3)
+    task.wait(0.2)
     if gotConn then gotConn:Disconnect() end
-    -- 回到原位（用旧位置，别乱跳）
-    teleport(oldPos)
-    task.wait(0.15)
-    return got
+
+    -- ⑨ 拾取成功 → 记黑名单（照抄 MYSCRIPT 的 banCoordinate）
+    if pickedUp then
+        banCoord(mesh.Position)
+    end
+
+    return pickedUp
 end
 
 -- ============================================================
@@ -1406,6 +1593,59 @@ local function farmLoop()
 end
 
 -- ============================================================
+--  17.4 物品 ESP（照抄 MYSCRIPT 的 applyESP）
+-- ============================================================
+local _espObjects = {}
+
+local function applyESP(part, name)
+    if _espObjects[part] then return end
+    if not part or part.Transparency == 1 then return end
+    if isCoordBanned(part.Position) or isInvalidItemPart(part) then return end
+
+    local bgui = Instance.new("BillboardGui")
+    bgui.Name = "YBA_Item_ESP"
+    bgui.AlwaysOnTop = true
+    bgui.Size = UDim2.new(0, 140, 0, 32)
+    bgui.Adornee = part
+
+    local text = Instance.new("TextLabel")
+    text.Parent = bgui
+    text.BackgroundTransparency = 1
+    text.Size = UDim2.new(1, 0, 1, 0)
+    text.Text = name
+    text.TextColor3 = Color3.fromRGB(0, 255, 255)
+    text.TextSize = 14
+    text.Font = Enum.Font.GothamBold
+    text.TextStrokeTransparency = 0
+
+    bgui.Parent = part
+    _espObjects[part] = bgui
+end
+
+local function clearESP()
+    for part, gui in pairs(_espObjects) do
+        if gui then gui:Destroy() end
+        _espObjects[part] = nil
+    end
+end
+
+-- 每帧刷新 ESP（只在开启时）
+task.spawn(function()
+    while true do
+        task.wait(0.5)
+        if CFG.ItemESP then
+            local list = scanItems(nil)
+            for _, it in ipairs(list) do
+                local mesh = it.model and it.model:FindFirstChild("MeshPart")
+                if mesh then applyESP(mesh, it.name) end
+            end
+        else
+            clearESP()
+        end
+    end
+end)
+
+-- ============================================================
 --  17.5 物品收集循环（修：不再疯狂跳）
 -- ============================================================
 local function itemFarmLoop()
@@ -1513,7 +1753,7 @@ local Window = WindUI:CreateWindow({
 })
 
 Window:Tag({
-    Title = "v4.2",
+    Title = "v4.3",
     Icon = "shield",
     Color = Color3.fromHex("#1c1c1c"),
     Border = true,
@@ -1642,6 +1882,28 @@ do
         Step = 10,
         Value = { Min = 30, Max = 300, Default = 120 },
         Callback = function(v) CFG.ItemTimeout = v end,
+    })
+
+    S:Toggle({
+        Title = "平滑飞行（防检测）",
+        Desc = "用 TweenService 平滑飞过去，不走瞬移",
+        Value = true,
+        Callback = function(v) CFG.UseFly = v end,
+    })
+
+    S:Slider({
+        Title = "飞行速度",
+        Desc = "studs/s，太快仍会被判定异常",
+        Step = 10,
+        Value = { Min = 50, Max = 350, Default = 150 },
+        Callback = function(v) CFG.FlySpeed = v end,
+    })
+
+    S:Toggle({
+        Title = "物品 ESP",
+        Desc = "在物品上方显示名字",
+        Value = false,
+        Callback = function(v) CFG.ItemESP = v end,
     })
 
     S:Button({
