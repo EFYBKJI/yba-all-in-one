@@ -359,14 +359,23 @@ PROTECT.DumpErrors = function()
     return #_errLog
 end
 
--- 启动防护
+-- 启动防护（注意：这里**不**装静音，等 UI 建好之后再开）
+-- 原因：启动阶段如果 UI 库拉不到 / 调用报错，静音会把唯一的线索吞掉。
 PROTECT.SetupAntiAfk()
 PROTECT.SetupKickListener()
-PROTECT.SetupMuteErrors()
-PROTECT.SetupMuteFuncLib()
 PROTECT.SetupHideTrace()
 PROTECT.SetupFeatureBlock()
 PROTECT.SetupRest()
+
+-- 静音开关：UI 建完后由 `PROTECT.EnableMute()` 打开
+PROTECT._muteOn = false
+PROTECT.EnableMute = function()
+    if PROTECT._muteOn then return end
+    PROTECT._muteOn = true
+    if CFG.MuteErrors then PROTECT.SetupMuteErrors() end
+    if CFG.MuteFuncLib then PROTECT.SetupMuteFuncLib() end
+    log("静音已开启（错误只记录，不弹窗）")
+end
 
 -- ============================================================
 --  5. 基础工具
@@ -867,8 +876,30 @@ end
 -- 14. 外部 UI — WindUI
 --     https://github.com/Footagesus/WindUI  (v1.6.x)
 -- ============================================================
-local WindUI = loadstring(game:HttpGet(
-    "https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))()
+local WINDUI_URL = "https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"
+
+print("[YBA] 正在加载 WindUI: " .. WINDUI_URL)
+
+local windOk, WindUI = pcall(function()
+    local src = game:HttpGet(WINDUI_URL)
+    if type(src) ~= "string" or #src < 1000 then
+        error("WindUI 源码长度异常: " .. tostring(type(src) == "string" and #src or src))
+    end
+    if src:sub(1, 15):find("<!DOCTYPE") or src:find("404: Not Found", 1, true) then
+        error("WindUI 地址返回了 HTML/404（地址失效或被拦截）")
+    end
+    local fn, cerr = loadstring(src)
+    if not fn then error("WindUI 编译失败: " .. tostring(cerr)) end
+    return fn()
+end)
+
+if not windOk or not WindUI then
+    print("[YBA][FATAL] WindUI 加载失败 → " .. tostring(WindUI))
+    print("[YBA][FATAL] 以下是完整报错，未静音；请把这段发给作者")
+    error(WindUI)
+end
+
+print("[YBA] WindUI 加载成功，版本: " .. tostring(WindUI.Version or "?"))
 
 local Window = WindUI:CreateWindow({
     Title = "YBA ALL-IN-ONE",
@@ -1222,3 +1253,6 @@ do
 end
 
 log("加载完成 · WindUI 已就绪")
+
+-- UI 建完，现在才开启静音（启动阶段保持不静音，方便排查）
+PROTECT.EnableMute()
