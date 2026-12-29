@@ -8,7 +8,7 @@
 ============================================================
 --]]
 
-local SCRIPT_VERSION = "v4.5-20261228"
+local SCRIPT_VERSION = "v4.6-20261228"
 print("[YBA] ==========================================")
 print("[YBA] YBA ALL-IN-ONE " .. SCRIPT_VERSION .. " 启动")
 print("[YBA] ==========================================")
@@ -1033,12 +1033,58 @@ local PROX_KEY = Enum.KeyCode.E          -- 互动键（Roblox 默认 E）
 local PROX_HOLD = 0.35                    -- 长按秒数
 
 -- 找 NPC 身上的 ProximityPrompt
+-- 找 NPC 的 ProximityPrompt（多层兜底）
 local function findPromptFor(questName)
     local dialogues = Workspace:FindFirstChild("Dialogues")
-    if not dialogues then return nil end
-    local node = dialogues:FindFirstChild(questName, true)
-    if not node then return nil end
-    return node:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if dialogues then
+        local node = dialogues:FindFirstChild(questName, true)
+        if node then
+            local p = node:FindFirstChildWhichIsA("ProximityPrompt", true)
+            if p then return p end
+        end
+    end
+
+    -- 兜底 1：直接用 questName 在 workspace 里搜索
+    local direct = Workspace:FindFirstChild(questName, true)
+    if direct then
+        local p = direct:FindFirstChildWhichIsA("ProximityPrompt", true)
+        if p then return p end
+    end
+
+    -- 兜底 2：按 Dialogues 里 Dialogue.Value 的值去找 NPC
+    if dialogues then
+        local node = dialogues:FindFirstChild(questName, true)
+        if node then
+            local dv = node:FindFirstChild("Dialogue", true)
+            if dv and dv.Value then
+                local npcName = tostring(dv.Value)
+                local living = Workspace:FindFirstChild("Living")
+                if living then
+                    local npc = living:FindFirstChild(npcName, true)
+                    if npc then
+                        local p = npc:FindFirstChildWhichIsA("ProximityPrompt", true)
+                        if p then return p end
+                    end
+                end
+                -- 再全局搜
+                local found = Workspace:FindFirstChild(npcName, true)
+                if found then
+                    return found:FindFirstChildWhichIsA("ProximityPrompt", true)
+                end
+            end
+        end
+    end
+
+    -- 兜底 3：遍历 workspace 所有 ProximityPrompt，找 ObjectText 匹配的
+    for _, obj in ipairs(Workspace:GetDescendants()) do
+        if obj:IsA("ProximityPrompt") then
+            local ot = tostring(obj.ObjectText or "")
+            if ot ~= "" and (ot:find(questName, 1, true) or questName:find(ot, 1, true)) then
+                return obj
+            end
+        end
+    end
+    return nil
 end
 
 -- 用真实键盘事件按 E（先按下、保持 HoldDuration、再松开）
@@ -1055,24 +1101,45 @@ end
 
 -- 尝试用键盘把对话框顶出来；成功返回 true
 -- 逻辑：站在 NPC 附近 → 连按 3 次 E（每次间隔 0.6~1.0s）→ 看 DialogueGui 在不在
+-- 找到 prompt 的世界位置（不管挂在 BasePart 还是 Model 上）
+local function getPromptCFrame(prompt)
+    if not prompt then return nil end
+    local p = prompt.Parent
+    -- 情况 1：prompt 直接挂在 BasePart
+    if p and p:IsA("BasePart") then return p.CFrame end
+    -- 情况 2：挂在 Model 上，找 HumanoidRootPart 或 PrimaryPart
+    if p and p:IsA("Model") then
+        local h = p:FindFirstChild("HumanoidRootPart") or p.PrimaryPart
+        if h then return h.CFrame end
+        for _, c in ipairs(p:GetDescendants()) do
+            if c:IsA("BasePart") then return c.CFrame end
+        end
+    end
+    -- 情况 3：更深的嵌套，向上找
+    local cur = p
+    while cur and cur ~= Workspace do
+        if cur:IsA("Model") then
+            local h = cur:FindFirstChild("HumanoidRootPart") or cur.PrimaryPart
+            if h then return h.CFrame end
+        end
+        cur = cur.Parent
+    end
+    return nil
+end
+
 local function openDialogueByKey(prompt, questName)
-    -- 先确保站进了 prompt 的激活范围
+    -- 先确保站进了 prompt 的激活范围（用 hardTeleport 直达）
     if prompt then
-        local part = prompt.Parent
-        if part and part:IsA("BasePart") then
-            local dist = prompt.MaxActivationDistance
-            -- 如果太远，先传送过去
-            if HRP and (HRP.Position - part.Position).Magnitude > dist * 0.8 then
-                teleport(part.CFrame + Vector3.new(0, 3, 0))
-                task.wait(0.25)
-            end
-        elseif prompt.Parent and prompt.Parent:IsA("Model") then
-            local mhrp = prompt.Parent:FindFirstChild("HumanoidRootPart") or prompt.Parent.PrimaryPart
-            if mhrp then
-                if HRP and (HRP.Position - mhrp.Position).Magnitude > 8 then
-                    teleport(mhrp.CFrame + Vector3.new(0, 3, 0))
-                    task.wait(0.25)
-                end
+        local targetCF = getPromptCFrame(prompt)
+        if targetCF and HRP then
+            local d = (HRP.Position - targetCF.Position).Magnitude
+            local maxD = prompt.MaxActivationDistance or 8
+            log("[%s] NPC 距离 %.1f（激活距离 %.1f）", questName, d, maxD)
+            if d > maxD * 0.7 then
+                -- 直接坐标传送（不走平滑飞行，否则等太久）
+                hardTeleport(targetCF + Vector3.new(0, 3, 0))
+                task.wait(0.35)
+                log("[%s] 已传送到 NPC", questName)
             end
         end
     end
@@ -1128,10 +1195,26 @@ local function acceptQuest(questName)
     local beforeP, beforeM = readQuest()
     local prompt = findPromptFor(questName)
 
+    log("[%s] 开始对话：prompt=%s npc=%s",
+        questName, tostring(prompt ~= nil), tostring(npcDialogue))
+
+    -- 先检查 Dialogues 里有没有这个节点
+    local dlgRow = Workspace:FindFirstChild("Dialogues")
+    if dlgRow then
+        log("[%s] Dialogues 有 %d 个子项", questName, #dlgRow:GetChildren())
+    else
+        log("[%s] ⚠ workspace.Dialogues 不存在！", questName)
+    end
+
     -- ===== 第 0 步：弹出对话框（键盘按 E 为主）=====
     if not openDialogueByKey(prompt, questName) then
         log("[%s] 对话框未弹出，继续尝试远程推进", questName)
+    else
+        log("[%s] 对话框已弹出 ✓", questName)
     end
+
+    local dlgCheck = Player.PlayerGui:FindFirstChild("DialogueGui")
+    log("[%s] DialogueGui=%s", questName, tostring(dlgCheck ~= nil))
 
     -- ===== 第 1 步：先用 GUI 点击（最接近真人）=====
     local gui = Player.PlayerGui:FindFirstChild("DialogueGui")
@@ -1380,25 +1463,49 @@ local function isInvalidItemPart(obj)
 end
 
 -- 扫描可捡物品（照抄 MYSCRIPT 的 resolveItemFromPrompt + getNearestItem）
-local function scanItems(nameFilter)
+-- 物品扫描（带调试：找不到时会打印为什么）
+local function scanItems(nameFilter, debugMode)
     local out = {}
     local spawns = Workspace:FindFirstChild("Item_Spawns")
-    local items  = spawns and spawns:FindFirstChild("Items")
-    if not items then return out end
+    if not spawns then
+        if debugMode then log("[扫描] 找不到 workspace.Item_Spawns") end
+        return out
+    end
+    local items = spawns:FindFirstChild("Items")
+    if not items then
+        if debugMode then log("[扫描] 找不到 Item_Spawns.Items") end
+        return out
+    end
+
+    local dropped = 0  -- 被过滤掉的数量（调试用）
 
     for _, model in pairs(items:GetChildren()) do
         pcall(function()
             if not model:IsA("Model") then return end
             local mesh = model:FindFirstChild("MeshPart")
             local prompt = model:FindFirstChild("ProximityPrompt")
-            if not mesh or not prompt then return end
+            if not mesh or not prompt then
+                dropped = dropped + 1
+                if debugMode then log("[扫描] %s 缺 MeshPart/Prompt", tostring(model.Name)) end
+                return
+            end
 
             local objName = prompt.ObjectText
             if nameFilter and objName ~= nameFilter then return end
-            if not nameFilter and not WANT[objName] then return end
+            if not nameFilter and not WANT[objName] then
+                dropped = dropped + 1
+                if debugMode then log("[扫描] %s 不在勾选里", tostring(objName)) end
+                return
+            end
 
-            -- 关键：MaxActivationDistance == 8 才是真物品（防诱饵）
-            if prompt.MaxActivationDistance ~= 8 then return end
+            -- 关键：真物品的 MaxActivationDistance 应该是 8，但不同版本可能不同
+            -- 这里放宽：只要 <= 15 就认为是真物品（诱饵通常是 0 或超大）
+            local mad = prompt.MaxActivationDistance
+            if mad and mad > 15 then
+                dropped = dropped + 1
+                if debugMode then log("[扫描] %s 诱饵 (距离=%s)", tostring(objName), tostring(mad)) end
+                return
+            end
 
             -- MYSCRIPT 的过滤：透明物品不捡
             if mesh.Transparency >= 1 then return end
@@ -1423,6 +1530,10 @@ local function scanItems(nameFilter)
                 model  = model,
             })
         end)
+    end
+
+    if debugMode then
+        log("[扫描] 找到 %d 件（过滤掉 %d）", #out, dropped)
     end
     return out
 end
@@ -1451,9 +1562,9 @@ local function collectOne(item)
         gotConn = Player.Backpack.ChildAdded:Connect(function() got = true end)
     end
 
-    -- ③ 平滑飞过去（不瞬移）
+    -- ③ 按 CFG.TeleportMode 传过去（三种方式都支持）
     local targetCF = CFrame.new(mesh.Position + Vector3.new(0, 1.2, 0))
-    local arrived = flyTo(targetCF, 8)
+    local arrived = teleport(targetCF)
 
     if not arrived then
         if gotConn then gotConn:Disconnect() end
@@ -1678,25 +1789,38 @@ local function sellOneItem(itemName)
     -- ② 传送/飞到商人位置
     local prompt, merchant = findMerchantPrompt()
     if not prompt then
-        log("找不到商人")
+        log("找不到商人（搜索 %s）", CFG.MerchantName)
         return false
     end
 
-    local mPart = merchant and (merchant:FindFirstChild("HumanoidRootPart") or merchant.PrimaryPart)
-    if mPart and HRP then
-        local d = (mPart.Position - HRP.Position).Magnitude
-        if d > 20 then
-            teleport(mPart.CFrame + Vector3.new(0, 3, 0))
-            task.wait(0.6)
+    -- 用 prompt 的世界位置（商家可能挂在 Model 上）
+    local promptCF = nil
+    if prompt.Parent and prompt.Parent:IsA("BasePart") then
+        promptCF = prompt.Parent.CFrame
+    elseif prompt.Parent and prompt.Parent:IsA("Model") then
+        local h = prompt.Parent:FindFirstChild("HumanoidRootPart") or prompt.Parent.PrimaryPart
+        if h then promptCF = h.CFrame end
+    end
+
+    -- 用 hardTeleport 直达（平滑飞太慢，会被后面的超时打断）
+    if promptCF and HRP then
+        local d = (HRP.Position - promptCF.Position).Magnitude
+        log("商人距离 %.1f", d)
+        if d > 8 then
+            hardTeleport(promptCF + Vector3.new(0, 3, 0))
+            task.wait(0.5)
+            log("已传送到商人")
         end
     end
 
-    -- ③ ★ 核心：走 RemoteEvent，不点 GUI（MYSCRIPT 的做法）
-    --    注意：MYSCRIPT 用的是 "Dialogue5" + NPC="Merchant"
+    -- ③ ★ 核心：走 RemoteEvent（MYSCRIPT 的做法）
+    --    每次重新获取 RemoteEv（角色可能重生过）
+    local charNow = Player.Character
+    local remoteNow = charNow and charNow:FindFirstChild("RemoteEvent")
     local sent = false
     pcall(function()
-        if RemoteEv then
-            RemoteEv:FireServer("EndDialogue", {
+        if remoteNow then
+            remoteNow:FireServer("EndDialogue", {
                 Option   = "Option1",
                 Dialogue = "Dialogue5",
                 NPC      = "Merchant",
@@ -2103,7 +2227,7 @@ local Window = WindUI:CreateWindow({
 })
 
 Window:Tag({
-    Title = "v4.5",
+    Title = "v4.6",
     Icon = "shield",
     Color = Color3.fromHex("#1c1c1c"),
     Border = true,
@@ -2252,13 +2376,19 @@ do
 
     S:Dropdown({
         Title = "收集模式",
-        Values = {
-            { Title = "传送逐个", Desc = "一个一个传过去捡", Callback = function() CFG.CollectMode = "teleport" end },
-            { Title = "横扫模式", Desc = "横着扫过去",       Callback = function() CFG.CollectMode = "sweep" end },
-            { Title = "跳跃模式", Desc = "跳着收",           Callback = function() CFG.CollectMode = "hop" end },
-        },
-        Value = nil,
-        AllowNone = true,
+        Desc  = "选择物品收集方式",
+        Values = { "传送逐个", "横扫模式", "跳跃模式" },
+        Value = "传送逐个",
+        Multi = false,
+        Callback = function(v)
+            local map = {
+                ["传送逐个"] = "teleport",
+                ["横扫模式"] = "sweep",
+                ["跳跃模式"] = "hop",
+            }
+            CFG.CollectMode = map[v] or "teleport"
+            log("收集模式 → %s (%s)", v, CFG.CollectMode)
+        end,
     })
 
     S:Slider({
@@ -2271,13 +2401,18 @@ do
     S:Dropdown({
         Title = "★ 传送方式",
         Desc  = "自己选喜欢的方式",
-        Values = {
-            { Title = "平滑飞行（最防检测）", Desc = "TweenService 飞过去，最安全", Callback = function() CFG.TeleportMode = "fly" end },
-            { Title = "直接坐标瞬移（最快）", Desc = "直接改坐标，可能被检测",   Callback = function() CFG.TeleportMode = "coord" end },
-            { Title = "高空下落（学别人的）", Desc = "先传天上，再掉下来",       Callback = function() CFG.TeleportMode = "drop" end },
-        },
-        Value = nil,
-        AllowNone = true,
+        Values = { "平滑飞行", "直接坐标", "高空下落" },
+        Value = "平滑飞行",
+        Multi = false,
+        Callback = function(v)
+            local map = {
+                ["平滑飞行"] = "fly",
+                ["直接坐标"] = "coord",
+                ["高空下落"] = "drop",
+            }
+            CFG.TeleportMode = map[v] or "fly"
+            log("传送方式 → %s (%s)", v, CFG.TeleportMode)
+        end,
     })
 
     S:Slider({
@@ -2304,12 +2439,14 @@ do
     S:Dropdown({
         Title = "安全区模式",
         Desc  = "没有目标物品时躲哪",
-        Values = {
-            { Title = "天上（默认）",   Desc = "飞天上，别人打不到", Callback = function() CFG.SafeMode = "sky" end },
-            { Title = "固定安全点",     Desc = "传送到 SafeSpot",   Callback = function() CFG.SafeMode = "spot" end },
-        },
-        Value = nil,
-        AllowNone = true,
+        Values = { "天上", "固定安全点" },
+        Value = "天上",
+        Multi = false,
+        Callback = function(v)
+            local map = { ["天上"] = "sky", ["固定安全点"] = "spot" }
+            CFG.SafeMode = map[v] or "sky"
+            log("安全区模式 → %s", v)
+        end,
     })
 
     S:Slider({
@@ -2324,10 +2461,25 @@ do
         Icon = "search",
         Justify = "Center",
         Callback = function()
-            local list = scanItems(nil)
+            -- 带 debug：会打印被过滤的原因（方便排查）
+            local list = scanItems(nil, true)
             log("可捡 %d 件：", #list)
             for _, it in ipairs(list) do
                 log("  - %s @ %s", it.name, tostring(it.cframe.Position))
+            end
+            -- 也打印 workspace 结构，方便排查
+            local sp = Workspace:FindFirstChild("Item_Spawns")
+            if sp then
+                log("Item_Spawns 存在，子项: ")
+                for _, c in ipairs(sp:GetChildren()) do
+                    log("  %s (%s)", c.Name, c.ClassName)
+                end
+            else
+                log("workspace.Item_Spawns 不存在！")
+                log("workspace 直接子项：")
+                for _, c in ipairs(Workspace:GetChildren()) do
+                    log("  %s", c.Name)
+                end
             end
         end,
     })
@@ -2356,10 +2508,7 @@ do
     local dropValues = {}
     for _, name in ipairs(items) do
         local info = ITEM_CAPS[name]
-        table.insert(dropValues, {
-            Title = ("%s（%s）"):format(info.zh, name),
-            Desc  = ("上限 %d"):format(info.cap),
-        })
+        table.insert(dropValues, ("%s（%s）"):format(info.zh, name))
     end
 
     local S2 = ItemTab:Section({
@@ -2377,15 +2526,18 @@ do
         AllowNone = true,
         Multi  = true,
         Callback = function(selection)
-            -- 先全部关掉，再按选择打开
+            -- 全部关掉，再按选中的打开
             for k in pairs(WANT) do WANT[k] = false end
-            if selection then
+            if type(selection) == "table" then
                 for _, v in ipairs(selection) do
-                    -- 从 Title "中文（English）" 里提取英文名
-                    local eng = tostring(v.Title):match("（(.+)）")
+                    local eng = tostring(v):match("（(.+)）")
                     if eng then WANT[eng] = true end
                 end
+            elseif type(selection) == "string" then
+                local eng = selection:match("（(.+)）")
+                if eng then WANT[eng] = true end
             end
+            log("收集选择已更新")
         end,
     })
 end
@@ -2428,15 +2580,6 @@ do
     for name in pairs(ITEM_CAPS) do table.insert(items, name) end
     table.sort(items)
 
-    local dropValues = {}
-    for _, name in ipairs(items) do
-        local info = ITEM_CAPS[name]
-        table.insert(dropValues, {
-            Title = ("%s（%s）"):format(info.zh, name),
-            Desc  = ("每次卖一个"),
-        })
-    end
-
     local S2 = SellTab:Section({
         Title = "出售开关（点击展开多选）",
         Desc = ("共 " .. #items .. " 种"),
@@ -2444,21 +2587,32 @@ do
         Opened = true,
     })
 
+    -- 用字符串 Values
+    local sellDropValues = {}
+    for _, name in ipairs(items) do
+        local info = ITEM_CAPS[name]
+        table.insert(sellDropValues, ("%s（%s）"):format(info.zh, name))
+    end
+
     S2:Dropdown({
         Title = "要出售哪些物品",
         Desc  = "点击展开，多选；不选 = 不卖",
-        Values = dropValues,
+        Values = sellDropValues,
         Value  = nil,
         AllowNone = true,
         Multi  = true,
         Callback = function(selection)
             for k in pairs(SELL) do SELL[k] = false end
-            if selection then
+            if type(selection) == "table" then
                 for _, v in ipairs(selection) do
-                    local eng = tostring(v.Title):match("（(.+)）")
+                    local eng = tostring(v):match("（(.+)）")
                     if eng then SELL[eng] = true end
                 end
+            elseif type(selection) == "string" then
+                local eng = selection:match("（(.+)）")
+                if eng then SELL[eng] = true end
             end
+            log("出售选择已更新")
         end,
     })
 end
